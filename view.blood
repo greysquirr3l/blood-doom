@@ -1,0 +1,388 @@
+namespace blood_doom
+
+// Turning the game into what is on the screen: the things in the world, the
+// weapon, the status bar, the automap and the pages between levels.
+
+/// The camera of the player.
+pub fn camera_of(g: Game, a: Assets) -> Camera {
+    let p = g.player
+    let speed = p.vx * p.vx + p.vy * p.vy
+    let bob = std.f64.min(speed / 4.0, 16.0) / 2.0 * std.f64.sin(g.tic.to_f64() * std.f64.TAU / 20.0)
+    let sec = g.level.sectors[sector_under(g.level, p.x, p.y).to_u64()]
+    let eye = p.z + EYE_HEIGHT - p.step_off - p.fallen + (if p.health > 0 { bob } else { 0.0 })
+    let flash = p.firing && weapon_flash(p.weapon, p.fire_tic).is_some()
+    let fixed: i32 = -1
+    if p.goggles > 4.0 || (p.goggles > 0.0 && (p.goggles * 4.0).to_u64() % 2 == 0) { fixed = 1 }
+    if p.invulnerable > 4.0 || (p.invulnerable > 0.0 && (p.invulnerable * 4.0).to_u64() % 2 == 0) { fixed = 32 }
+    Camera {
+        x: p.x
+        y: p.y
+        z: std.f64.max(std.f64.min(eye, sec.ceil_h - 4.0), p.z + 4.0)
+        angle: p.angle
+        pitch: p.pitch
+        extra_light: (if flash { 2 } else { 0 }) + g.light_level / 16
+        fixed_light: fixed
+        tic: g.tic
+        sky: a.texture_ids.lookup(sky_name(g.map_name)) ?? NO_ID
+    }
+}
+
+/// The number of a map, from its name.
+pub fn map_number(name: str) -> u64 {
+    if name.len() != 5 { return 1 }
+    (name.byte(3) - 48).to_u64() * 10 + (name.byte(4) - 48).to_u64()
+}
+
+/// The sky over a map.
+fn sky_name(map: str) -> str {
+    let n = map_number(map)
+    if n < 12 { "SKY1" } else if n < 21 { "SKY2" } else { "SKY3" }
+}
+
+/// The frame an actor shows, and whether it glows.
+fn actor_frame(ac: Actor) -> (u64, bool) {
+    if ac.script != "" {
+        let p = script_at(ac.script, ac.script_tic)
+        return (p.frame, p.bright || ac.bright)
+    }
+    if !is_monster(ac.kind) {
+        let n = ac.frames.len()
+        if n == 0 { return (0, ac.bright) }
+        let f = ac.frames.byte((ac.anim * 6.0).to_u64() % n)
+        return ((f - 65).to_u64(), ac.bright)
+    }
+    if ac.ai == AI_PAIN { return (pain_frame(ac.kind), ac.bright) }
+    if ac.kind == 72 { return (0, false) }
+    let n = walk_frames(ac.kind)
+    // a monster that is only standing about shifts between two frames
+    if ac.ai == AI_IDLE { return ((ac.anim * 3.5).to_u64() % std.num.min(n, 2), ac.bright) }
+    ((ac.anim * TICS_PER_SEC / (step_tics(ac.kind) * 2.0)).to_u64() % n, ac.bright)
+}
+
+/// Draw the world, and everything standing in it.
+pub fn draw_world(mut fb: Frame, a: Assets, g: Game) {
+    let cam = camera_of(g, a)
+    render_view(mut fb, a, g.level, cam)
+    let sprites: Vec<Sprite> = Vec.new()
+    for ac in g.actors {
+        if ac.gone || ac.sprite == "" { continue }
+        let .Some(set) = a.sprite_ids.lookup(ac.sprite) else { continue }
+        let (frame, bright) = actor_frame(ac)
+        let .Some((patch, flip)) = sprite_patch(a, set, frame, cam, ac.x, ac.y, ac.angle) else { continue }
+        sprites.push(Sprite {
+            x: ac.x, y: ac.y, z: ac.z, patch: patch, flip: flip
+            light: g.level.sectors[sector_under(g.level, ac.x, ac.y).to_u64()].light
+            bright: bright, shadow: ac.kind == 58 && ac.state != ACTOR_DEAD
+        })
+    }
+    render_sprites(mut fb, a, g.level, sprites)
+    draw_weapon(mut fb, a, g)
+    fb.tint = screen_tint(g.player)
+}
+
+/// The palette for how the player feels: red for pain, gold for a pickup,
+/// green in a radiation suit.
+fn screen_tint(p: Player) -> u64 {
+    let red = p.pain
+    if p.berserk_glow > 0.0 { red = std.f64.max(red, p.berserk_glow * 2.0) }
+    if red > 0.0 { return 1 + std.num.min((red / 8.0).to_u64(), 7) }
+    if p.bonus > 0.0 { return 9 + std.num.min((p.bonus / 8.0).to_u64(), 3) }
+    if p.suit > 4.0 || (p.suit > 0.0 && (p.suit * 4.0).to_u64() % 2 == 0) { return 13 }
+    0
+}
+
+/// Draw the weapon in the player's hands.
+fn draw_weapon(mut fb: Frame, a: Assets, g: Game) {
+    let p = g.player
+    if p.lowered >= 96.0 { return }
+    let frame: u64 = 0
+    let light = hand_light(fb, g.level.sectors[p.sector.to_u64()].light)
+    let bx: f64 = 0.0
+    let by = p.lowered
+    if p.firing {
+        frame = script_at(fire_script(p.weapon), p.fire_tic).frame
+    } else {
+        if p.weapon == WEAPON_CHAINSAW { frame = 2 + (g.tic / 4) % 2 }
+        // it swings as the player walks
+        let bob = std.f64.min((p.vx * p.vx + p.vy * p.vy) / 4.0, 16.0)
+        let t = g.tic.to_f64() * std.f64.TAU / 70.0
+        bx = bob * std.f64.cos(t)
+        by = by + bob * std.f64.abs(std.f64.sin(t))
+    }
+    draw_hand(mut fb, a, weapon_sprite(p.weapon), frame, bx, by, light)
+    if p.firing && weapon_flash(p.weapon, p.fire_tic) is .Some(f) { draw_hand(mut fb, a, f.0, f.1, bx, by, 0) }
+}
+
+/// Draw one picture of a weapon.
+fn draw_hand(mut fb: Frame, a: Assets, sprite: str, frame: u64, x: f64, y: f64, light: u64) {
+    let .Some(set) = a.sprite_ids.lookup(sprite) else { return }
+    let frames = a.sprites[set.to_u64()].frames.view_of()
+    if frame >= frames.len() { return }
+    let id = frames[frame].patch[0]
+    if id == NO_ID { return }
+    draw_patch(mut fb, a, id, 1 + x.to_i64(), 16 + y.to_i64(), light, fb.view_h)
+}
+
+/// Draw a number with its last digit ending at a column.
+fn draw_number(mut fb: Frame, a: Assets, prefix: str, step: i64, right: i64, y: i64, value: i32) {
+    let n = std.num.max(value, 0)
+    let x = right
+    loop {
+        x -= step
+        draw_graphic(mut fb, a, "${prefix}${n % 10}", x, y)
+        n = n / 10
+        if n == 0 { break }
+    }
+}
+
+/// Draw text in Doom's small red letters. Gives the column after it.
+pub fn draw_text(mut fb: Frame, a: Assets, text: str, x0: i64, y: i64) -> i64 {
+    let x = x0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c >= 97 && c <= 122 { c = c - 32 }
+        if c <= 32 || c > 95 { x += 4; continue }
+        let .Some(id) = a.graphics.lookup("STCFN0${c}") else { x += 4; continue }
+        draw_patch(mut fb, a, id, x, y, 0, fb.h)
+        x += a.patches[id.to_u64()].tex.width.to_i64()
+    }
+    x
+}
+
+/// How wide a text is in the small letters.
+fn text_width(a: Assets, text: str) -> i64 {
+    let x: i64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c >= 97 && c <= 122 { c = c - 32 }
+        x += if a.graphics.lookup("STCFN0${c}") is .Some(id) { a.patches[id.to_u64()].tex.width.to_i64() } else { 4 }
+    }
+    x
+}
+
+/// The face in the middle of the status bar.
+fn face_name(g: Game) -> str {
+    let p = g.player
+    if p.health <= 0 { return "STFDEAD0" }
+    if p.god || p.invulnerable > 0.0 { return "STFGOD0" }
+    let hurt = 4 - std.num.clamp((p.health - 1) / 20, 0, 4)
+    if p.grin > 0.0 { return "STFEVL${hurt}" }
+    if p.pain > 20.0 { return "STFOUCH${hurt}" }
+    if p.pain > 0.0 { return "STFKILL${hurt}" }
+    if p.firing && p.refire { return "STFKILL${hurt}" }
+    // looking about, half a second at a time
+    let look = (g.tic / 17 * 7919) % 3
+    "STFST${hurt}${look}"
+}
+
+/// Draw the status bar.
+pub fn draw_bar(mut fb: Frame, a: Assets, g: Game) {
+    let p = g.player
+    fill_sides(mut fb, a, fb.view_h)
+    draw_graphic(mut fb, a, "STBAR", 0, 168)
+    let (cost, have) = ammo_of(p, p.weapon)
+    if cost > 0 { draw_number(mut fb, a, "STTNUM", 14, 44, 171, have) }
+    draw_number(mut fb, a, "STTNUM", 14, 90, 171, p.health)
+    draw_graphic(mut fb, a, "STTPRCNT", 90, 171)
+    draw_graphic(mut fb, a, "STARMS", 104, 168)
+    for n in 2i64..8 {
+        let w = if n == 7 { WEAPON_BFG } else { n.to_u8() }
+        let owned = p.weapons & weapon_bit(w) != 0 || (n == 3 && p.weapons & weapon_bit(WEAPON_SUPER) != 0)
+        draw_graphic(mut fb, a, if owned { "STYSNUM${n}" } else { "STGNUM${n}" }, 111 + (n - 2) % 3 * 12, 172 + (n - 2) / 3 * 10)
+    }
+    draw_graphic(mut fb, a, face_name(g), 143, 168)
+    draw_number(mut fb, a, "STTNUM", 14, 221, 171, p.armor)
+    draw_graphic(mut fb, a, "STTPRCNT", 221, 171)
+    for k in 0u32..3 {
+        let card = p.keys & (1 << k) != 0
+        let skull = p.keys & (8 << k) != 0
+        if card || skull { draw_graphic(mut fb, a, "STKEYS${if skull { k + 3 } else { k }}", 239, 171 + k.to_i64() * 10) }
+    }
+    let n: i32 = if p.backpack { 2 } else { 1 }
+    let rows: [(i32, i32); 4] = [(p.bullets, 200), (p.shells, 50), (p.rockets, 50), (p.cells, 300)]
+    for i in 0u64..4 {
+        // the bar lists bullets, shells, rockets, cells from top to bottom
+        let y = 173 + i.to_i64() * 6
+        draw_number(mut fb, a, "STYSNUM", 4, 288, y, rows[i].0)
+        draw_number(mut fb, a, "STYSNUM", 4, 314, y, rows[i].1 * n)
+    }
+}
+
+/// Fill what a wide screen leaves beside a 320 column page.
+fn fill_sides(mut fb: Frame, a: Assets, from: u64) {
+    let left = page_left(fb)
+    if left <= 0 { return }
+    let .Some(id) = a.flat_ids.lookup("GRNROCK") else { return }
+    let zoom = fb.zoom
+    for y in from..fb.h {
+        for x in 0..fb.w {
+            if x.to_i64() >= left && x.to_i64() < fb.w.to_i64() - left { continue }
+            fb.pixels[y * fb.w + x] = a.flats[id.to_u64()].pixels[(y / zoom % 64) * 64 + x / zoom % 64]
+        }
+    }
+}
+
+/// Draw the message and the cheat being typed over the view.
+pub fn draw_messages(mut fb: Frame, a: Assets, g: Game) {
+    if g.message_timer > 0.0 { let _ = draw_text(mut fb, a, g.message, 2, 2) }
+}
+
+/// Draw a line of one colour, clipped to the view.
+fn draw_line(mut fb: Frame, x0: f64, y0: f64, x1: f64, y1: f64, colour: u8) {
+    let w = fb.w.to_f64()
+    let h = fb.view_h.to_f64()
+    if (x0 < 0.0 && x1 < 0.0) || (x0 >= w && x1 >= w) || (y0 < 0.0 && y1 < 0.0) || (y0 >= h && y1 >= h) { return }
+    let n = std.f64.ceil(std.f64.max(std.f64.abs(x1 - x0), std.f64.abs(y1 - y0))) + 1.0
+    let dx = (x1 - x0) / n
+    let dy = (y1 - y0) / n
+    for i in 0..n.to_u64() + 1 {
+        let x = x0 + dx * i.to_f64()
+        let y = y0 + dy * i.to_f64()
+        if x < 0.0 || y < 0.0 || x >= w || y >= h { continue }
+        for s in 0..(fb.zoom + 1) / 2 {
+            let at = y.to_u64() * fb.w + x.to_u64() + s
+            if x.to_u64() + s < fb.w { fb.pixels[at] = colour }
+        }
+    }
+}
+
+/// Mark the lines the player can see, for the automap.
+pub fn remember_lines(mut g: Game, fb: Frame) {
+    for line in fb.seen { g.level.lines[line.to_u64()].seen = true }
+}
+
+/// Draw the automap over the view.
+pub fn draw_map(mut fb: Frame, a: Assets, g: Game, scale: f64) {
+    for i in 0..fb.w * fb.view_h { fb.pixels[i] = 0 }
+    let p = g.player
+    let zoom = fb.zoom.to_f64() * scale
+    let cx = fb.w.to_f64() / 2.0
+    let cy = fb.view_h.to_f64() / 2.0
+    for ld in g.level.lines {
+        if ld.flags & LINE_HIDDEN != 0 { continue }
+        if !ld.seen && !p.has_map { continue }
+        let colour: u8 = 99
+        if ld.seen {
+            if ld.back_sector < 0 || ld.flags & LINE_SECRET != 0 { colour = 176 }
+            else {
+                let f = g.level.sectors[ld.front_sector.to_u64()]
+                let b = g.level.sectors[ld.back_sector.to_u64()]
+                if door_key(ld.special) & KEY_BLUE != 0 { colour = 200 }
+                else if door_key(ld.special) & KEY_YELLOW != 0 { colour = 231 }
+                else if f.floor_h != b.floor_h { colour = 64 }
+                else if f.ceil_h != b.ceil_h { colour = 231 }
+                else { continue }
+            }
+        }
+        let v1 = g.level.vertices[ld.v1.to_u64()]
+        let v2 = g.level.vertices[ld.v2.to_u64()]
+        // pixels are a fifth taller than wide, so the map is squashed to fit
+        draw_line(mut fb, cx + (v1.x - p.x) * zoom, cy - (v1.y - p.y) * zoom / 1.2, cx + (v2.x - p.x) * zoom, cy - (v2.y - p.y) * zoom / 1.2, colour)
+    }
+    let (sin, cos) = std.f64.sin_cos(p.angle)
+    let shape: [f64; 12] = [-18.0, 0.0, 18.0, 0.0, 18.0, 0.0, 8.0, 6.0, 18.0, 0.0, 8.0, -6.0]
+    for k in 0u64..3 {
+        let (ax, ay, bx, by) = (shape[k * 4], shape[k * 4 + 1], shape[k * 4 + 2], shape[k * 4 + 3])
+        draw_line(mut fb, cx + (ax * cos - ay * sin) * zoom, cy - (ax * sin + ay * cos) * zoom / 1.2, cx + (bx * cos - by * sin) * zoom, cy - (bx * sin + by * cos) * zoom / 1.2, 209)
+    }
+    let _ = draw_text(mut fb, a, "${g.map_name}  kills ${g.kills}/${g.kills_total}  items ${g.items}/${g.items_total}  secrets ${g.secrets}/${g.secrets_total}", 2, 158)
+}
+
+/// Draw everything there is to see while playing.
+pub fn draw_game(mut fb: Frame, a: Assets, mut g: Game, map_scale: f64) {
+    draw_world(mut fb, a, g)
+    remember_lines(mut g, fb)
+    if map_scale > 0.0 { draw_map(mut fb, a, g, map_scale) }
+    draw_bar(mut fb, a, g)
+    draw_messages(mut fb, a, g)
+}
+
+/// Draw the title page.
+pub fn draw_title(mut fb: Frame, a: Assets, skill: u8) {
+    clear_frame(mut fb, 0)
+    fb.tint = 0
+    draw_graphic(mut fb, a, "TITLEPIC", 0, 0)
+    let names: [str; 5] = ["I'm too young to die", "Hey, not too rough", "Hurt me plenty", "Ultra-violence", "Nightmare!"]
+    let text = "< ${names[(skill - 1).to_u64()]} >   press fire"
+    let x = (320 - text_width(a, text)) / 2
+    // a band behind the words, so that they can be read on the picture
+    let zoom = fb.zoom
+    for y in 184 * zoom..196 * zoom { for c in 0..fb.w { fb.pixels[y * fb.w + c] = a.colormap[24 * 256 + fb.pixels[y * fb.w + c].to_u64()] } }
+    let _ = draw_text(mut fb, a, text, x, 187)
+}
+
+/// Draw a share of a total, counted up as the page is shown.
+fn draw_share(mut fb: Frame, a: Assets, label: str, y: i64, got: i32, total: i32, shown: u64) {
+    draw_graphic(mut fb, a, label, 50, y)
+    let share = if total <= 0 { 100 } else { got * 100 / total }
+    draw_number(mut fb, a, "WINUM", 15, 270, y, std.num.min(share, shown.to_i32() * 2))
+    draw_graphic(mut fb, a, "WIPCNT", 270, y)
+}
+
+/// Draw the page between two levels.
+pub fn draw_intermission(mut fb: Frame, a: Assets, g: Game, shown: u64) {
+    clear_frame(mut fb, 0)
+    fb.tint = 0
+    draw_graphic(mut fb, a, "INTERPIC", 0, 0)
+    let n = map_number(g.map_name) - 1
+    let name = "CWILV${n / 10}${n % 10}"
+    if a.graphics.lookup(name) is .Some(id) {
+        let w = a.patches[id.to_u64()].tex.width.to_i64()
+        draw_patch(mut fb, a, id, (320 - w) / 2, 4, 0, fb.h)
+    }
+    if a.graphics.lookup("WIF") is .Some(id) {
+        let w = a.patches[id.to_u64()].tex.width.to_i64()
+        draw_patch(mut fb, a, id, (320 - w) / 2, 24, 0, fb.h)
+    }
+    draw_share(mut fb, a, "WIOSTK", 60, g.kills, g.kills_total, shown)
+    draw_share(mut fb, a, "WIOSTI", 85, g.items, g.items_total, shown)
+    draw_share(mut fb, a, "WISCRT2", 110, g.secrets, g.secrets_total, shown)
+    draw_graphic(mut fb, a, "WITIME", 50, 145)
+    let secs = (g.tic / 35).to_i32()
+    draw_number(mut fb, a, "WINUM", 15, 200, 145, secs / 60)
+    draw_graphic(mut fb, a, "WICOLON", 202, 145)
+    draw_graphic(mut fb, a, "WINUM${secs % 60 / 10}", 212, 145)
+    draw_graphic(mut fb, a, "WINUM${secs % 10}", 227, 145)
+}
+
+/// The screen melting from one picture into another.
+pub struct Melt {
+    pub old: Vec<u8>
+    pub drop: Vec<i64>
+}
+
+/// Start melting a picture away.
+pub fn start_melt(fb: Frame, seed: u64) -> Melt {
+    let columns = fb.w / (2 * fb.zoom) + 1
+    let drop: Vec<i64> = Vec.with_capacity<i64>(columns)
+    let r = seed % 65536 * 2654435 % 2147483648 + 1
+    let y: i64 = -((r / 16 % 16).to_i64())
+    for _ in 0..columns {
+        drop.push(y)
+        r = (r * 1103515245 + 12345) % 2147483648
+        y = std.num.clamp(y + (r >> 16).to_i64() % 3 - 1, -15, 0)
+    }
+    Melt { old: fb.pixels.clone(), drop: drop }
+}
+
+/// Melt one tic further, leaving the old picture over the new one in `fb`.
+/// Says whether there is anything left to melt.
+pub fn melt_step(mut m: Melt, mut fb: Frame) -> bool {
+    let busy = false
+    let zoom = fb.zoom.to_i64()
+    for i in 0..m.drop.len() {
+        let d = m.drop[i]
+        if d < 200 {
+            busy = true
+            m.drop[i] = if d < 0 { d + 1 } else if d < 16 { d + d + 1 } else { d + 16 }
+        }
+        let from = std.num.clamp(m.drop[i], 0, 200) * zoom
+        let x0 = i * 2 * fb.zoom
+        for y in from.to_u64()..fb.h {
+            for x in x0..std.num.min(x0 + 2 * fb.zoom, fb.w) {
+                fb.pixels[y * fb.w + x] = m.old[(y - from.to_u64()) * fb.w + x]
+            }
+        }
+    }
+    busy
+}

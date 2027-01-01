@@ -1,0 +1,73 @@
+===========================================================================
+Title            : BLOOD.WAD 
+Date Finished    :  September 10, 1996
+Author           : Whillie
+Email Address    : whillie@lse.fullfeed.com    **Please e-mail me with
+your comments, suggestions, complaints..............
+
+Other Files By Author   : This is my first PWAD (Except for an earlier version of this wad, completed August 7, 1996)
+
+Description :  I had allot of fun creating and play testing Blood, my 
+first completed pwad.   Part-way through the creation process I decided 
+to switch from Doom to Doom2 (just gotta have that supershot gun). I had 
+allot of fun picking and setting different sounds for the wad.  The music 
+comes from that old metal head rock era.  As you play, see how 
+many movie sound bites you can pick out.  There are bites from at least 
+five different movies, as well as the world of TV and sounds from the 
+Internet at large.  Version 1.1 of my Blood wad (thats this version)  has some texture fixes, a few changes in monster placement, sound file fixes and additions, an additional song, and a few more powerups.  Some had said the first Blood Wad was a bit too hard.  
+
+Additional Credits to   : The creators of the wad construction tools I used,
+ID software, and my friends for play testing.
+===========================================================================
+* DOOM II file*
+
+New level WAD  : Yes
+
+* Play Information *
+
+Map #                   : Map 01
+Single Player           : Yes
+Cooperative 2-4 Player  : Yes  
+Deathmatch 2-4 Player   : Yes
+Difficulty Settings     : Yes
+New Sounds              : Yes
+New Music               : Yes
+New Graphics            : No
+Demos Replaced          : None
+
+* Construction *
+
+Base                    :  New level from scratch 
+Build Time              :  More hours than I care to admit!
+Editors & tools used    :  Waded 1.88 b
+                           W32DEU 5.2
+                           DM2CON  (when I converted from Doom to Doom 2)
+                           DMAUD 1.1C
+                           MUSTOOL
+                           DMAXIT
+Known Bugs        : None known (If you find any, please e-mail me)
+Will  Not Run With...     : Doom 1/Ultimate Doom.  The wad was made for 
+Doom2, also tested and will work as a pwad in Final Doom.
+
+* Copyright / Permissions *
+
+Authors MAY use this level as a base to build additional levels.  
+I only ask two things;  you credit my wad in your text file as the 
+starting point and you send me a copy-It would be great to see what's 
+been done.
+
+You MAY distribute this WAD, provided you include this file, with
+no modifications.  You may distribute this file in any electronic
+format (BBS, Diskette, CD, etc.) as long as you include this file 
+intact.
+
+All movie/TV sound clips are owned by the companies holding the 
+copyrights for the respective movies or shows from which the clips came.  
+The songs are the property of the respective copyright holder(s).
+
+* Where to get this WAD *
+
+FTP sites: ftp://ftp.cdrom.com/pub/doom2/levels/doom2/a-c/
+
+Other:  -Newsgroup: alt.binaries.doom
+

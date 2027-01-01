@@ -1,0 +1,362 @@
+namespace blood_doom
+
+/// What the program is showing.
+@derive(Copy, Eq)
+enum Page {
+    Title
+    Playing
+    Between
+}
+
+/// A number from the environment, or a default.
+fn env_number(name: str, fallback: f64) -> f64 needs { std.sys.Env } {
+    let .Some(v) = std.sys.Env.var(name) else { return fallback }
+    std.num.parse_f64(v) ?? fallback
+}
+
+/// The place in the map list to start at, from the MAP environment variable.
+fn wanted_map(maps: Vec<(u64, str)>) -> u64 needs { std.sys.Env } {
+    let want = upper(std.sys.Env.var("MAP") ?? "MAP01")
+    for i in 0..maps.len() { if maps[i].1 == want { return i } }
+    0
+}
+
+/// Load a level and get it ready to play.
+fn open_level(w: Wad, a: Assets, maps: Vec<(u64, str)>, at: u64, p: Player, skill: u8) -> Option<Game> {
+    let l = load_level(w, maps[at].0)?
+    bind_level(mut l, a)
+    .Some(start_level_at(move l, maps[at].0, p, skill))
+}
+
+/// The level after this one. Two maps have a second, hidden way out.
+fn next_level(name: str, secret: bool, count: u64) -> u64 {
+    let n = map_number(name)
+    let next = if secret && n == 15 { 31 } else if secret && n == 31 { 32 } else if n == 31 || n == 32 { 16 } else { n + 1 }
+    // after the last level it starts all over
+    if next > 30 && n == 30 || next > count { 0 } else { next - 1 }
+}
+
+/// Write one frame of a level as a picture file.
+fn take_picture(w: Wad, a: Assets, maps: Vec<(u64, str)>, at: u64, skill: u8) -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let .Some(g) = open_level(w, a, maps, at, new_player(), skill) else { return 1 }
+    if std.sys.Env.var("PICTURE_X").is_some() || std.sys.Env.var("PICTURE_Y").is_some() {
+        g.player.x = env_number("PICTURE_X", g.player.x)
+        g.player.y = env_number("PICTURE_Y", g.player.y)
+        g.player.sector = sector_under(g.level, g.player.x, g.player.y)
+        g.player.z = g.level.sectors[g.player.sector.to_u64()].floor_h
+    }
+    g.player.angle = env_number("PICTURE_ANGLE", g.player.angle * 180.0 / std.f64.PI) * std.f64.PI / 180.0
+    g.player.lowered = 0.0
+    let _ = play_demo(mut g, env_number("PICTURE_TICS", 0.0).to_u64())
+    let zoom = std.num.clamp(env_number("SCALE", 2.0).to_u64(), 1, 6)
+    let fb = new_frame(426 * zoom, zoom)
+    draw_game(mut fb, a, mut g, env_number("PICTURE_MAP", 0.0))
+    let _ = write_bytes(frame_ppm(fb, shown_palette(a, fb.tint, gamma_table(env_number("GAMMA", 0.0).to_u64()))))
+    0
+}
+
+/// Read a few keys from the terminal and say what they were.
+fn key_probe() -> u8 needs { std.sys.Stdio, std.os.Libc, std.sys.Tty, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let .Some(tty) = enter_raw() else { return no_terminal() }
+    let input = new_input()
+    let t = ask_talents(mut input, std.sys.Clock.now())
+    let screen = match t.screen {
+        .Shared => "pixels, in shared memory"
+        .Direct => "pixels, sent down the line"
+        .Truecolor => "half blocks, all colours"
+        .Ansi256 => "half blocks, 256 colours"
+    }
+    write_codes("screen: ${screen}\r\nkeys let go: ${if t.releases { "reported" } else { "guessed" }}\r\nthe mouse: ${if t.pixels { "to the pixel" } else { "to the letter" }}\r\npress three keys\r\n")
+    if t.releases { write_codes("~[>11u") }
+    let seen: u64 = 0
+    while seen < 3 {
+        fill_input(mut input, 50)
+        loop {
+            match next_event(mut input) {
+                .Nothing => break
+                .Down { code, again, .. } => { if !again { seen += 1; write_codes("down ${code}\r\n") } }
+                .Up { code } => write_codes("up ${code}\r\n")
+                _ => {}
+            }
+        }
+    }
+    if t.releases { write_codes("~[<u") }
+    leave_raw(tty)
+    0
+}
+
+/// Say that there is no terminal to play on.
+fn no_terminal() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("blood-doom needs a terminal. Try: DEMO=1 blood run")
+    2
+}
+
+/// Everything about the screen that lasts from frame to frame.
+struct Display {
+    talents: Talents
+    size: (u64, u64, u64, u64)
+    at: Place
+    gamma: Vec<u32>
+    /// The last frame of half blocks.
+    blocks: Vec<u32>
+    count: u64
+    /// How many pictures the terminal has not said it has read.
+    unread: u64
+    sent_at: f64
+    name: u64
+}
+
+/// Show a frame, unless the terminal is still busy with the last ones.
+fn show(mut d: Display, fb: Frame, a: Assets, now: f64) needs { std.sys.Stdio, std.sys.Fs } {
+    let palette = shown_palette(a, fb.tint, d.gamma)
+    if d.talents.screen == .Shared || d.talents.screen == .Direct {
+        if d.unread >= 2 && now - d.sent_at < 0.5 { return }
+        let (codes, rgb, path) = image_codes(fb, palette, d.at, d.talents.screen, d.name, d.count)
+        if path != "" {
+            let ok = try { std.sys.Fs.write(path, rgb)?; true } catch { std.sys.IoError { .. } => false }
+            if !ok { d.talents.screen = .Direct; return }
+        }
+        d.unread = if now - d.sent_at >= 0.5 { 1 } else { d.unread + 1 }
+        d.sent_at = now
+        d.count += 1
+        let _ = write_bytes(codes)
+        return
+    }
+    let blocks = shrink(fb, palette, d.at.cols, d.at.rows * 2)
+    let _ = write_bytes(block_codes(blocks, d.blocks, d.at, d.talents.screen == .Truecolor))
+    d.blocks = blocks
+}
+
+/// The frame that suits the terminal, and where it goes on it.
+fn fit(mut d: Display, scale: u64) -> Frame needs { std.os.Libc, std.sys.Stdio } {
+    d.size = terminal_size()
+    let page = page_width(d.size)
+    d.at = place_frame(d.size, page)
+    d.blocks = Vec.new()
+    write_codes("~[0m~[2J")
+    new_frame(page * scale, scale)
+}
+
+/// Play until the player has had enough.
+fn play(w: Wad, a: Assets, maps: Vec<(u64, str)>, first_map: u64, first_skill: u8, mut input: Input, mut mouse: Mouse, talents: Talents, name: u64, mut speaker: Speaker, mut mixer: Mixer) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Env, std.sys.Clock } {
+    let map_no = first_map
+    let skill = first_skill
+    let keys = new_keyboard(talents.releases)
+    let scale: u64 = match talents.screen {
+        .Shared => 3
+        .Direct => 1
+        _ => 2
+    }
+    scale = std.num.clamp(env_number("SCALE", scale.to_f64()).to_u64(), 1, 6)
+    let bright = std.num.min(env_number("GAMMA", 1.0).to_u64(), 4)
+    let d = Display {
+        talents: talents, size: (80, 24, 0, 0), at: Place { col: 0, row: 0, cols: 80, rows: 24 }
+        gamma: gamma_table(bright), blocks: Vec.new(), count: 0, unread: 0, sent_at: 0.0, name: name
+    }
+    let fb = fit(mut d, scale)
+    fit_mouse(mut mouse, d.size)
+    let .Some(g) = open_level(w, a, maps, map_no, new_player(), skill) else { return 1 }
+    // a level asked for by name starts at once
+    let page: Page = if std.sys.Env.var("MAP").is_some() { .Playing } else { .Title }
+    let melt: Vec<Melt> = Vec.new()
+    let between: u64 = 0
+    let map_scale: f64 = 0.15
+    let show_map = false
+    let paused = false
+    let always_run = false
+    let running = true
+    let next_tic = now_seconds()
+    // what has been pressed since the last tic
+    let go = false
+    let act = false
+    let again = false
+
+    while running {
+        // wait for the next tic, or a key
+        let wait = (next_tic - now_seconds()) * 1000.0
+        fill_input(mut input, std.num.clamp(wait.to_i64(), 0, 28).to_i32())
+        loop {
+            let ev = next_event(mut input)
+            if ev == .Nothing { break }
+            if ev is .Graphics { .. } { if d.unread > 0 { d.unread -= 1 }; continue }
+            if ev is .Up { code } {
+                if hold_of(code) is .Some(h) { release(mut keys, h) }
+                continue
+            }
+            if ev is .Focus { here } {
+                // keys let go in another window are never heard of
+                if !here { release_all(mut keys); rest_mouse(mut mouse) }
+                continue
+            }
+            if ev is .Mouse { code, x, y, down } {
+                match mouse_event(mut mouse, code, x, y, down) {
+                    .Fire => go = true
+                    .Use => act = true
+                    .WheelUp => {
+                        if page == .Playing && show_map { map_scale = std.f64.min(map_scale * 1.15, 1.0) }
+                        else if page == .Playing { cycle_weapon(mut g, true) }
+                    }
+                    .WheelDown => {
+                        if page == .Playing && show_map { map_scale = std.f64.max(map_scale / 1.15, 0.03) }
+                        else if page == .Playing { cycle_weapon(mut g, false) }
+                    }
+                    .Nothing => {}
+                }
+                continue
+            }
+            let .Down { code, again: repeat, shift, ctrl } = ev else { continue }
+            if code == 27 || (ctrl && code == 99) { running = false; break }
+            if hold_of(code) is .Some(h) { press(mut keys, h, now_seconds(), shift) }
+            if repeat { continue }
+            if code == 32 || code == 13 || code == KEY_CTRL { go = true }
+            if code == 45 || code == 61 || code == 43 {
+                bright = if code == 45 { if bright > 0 { bright - 1 } else { 0 } } else { std.num.min(bright + 1, 4) }
+                d.gamma = gamma_table(bright)
+                continue
+            }
+            if code == 109 && g.cheat_len == 0 { mixer.muted = !mixer.muted; continue }
+            if code == 98 && g.cheat_len == 0 { mixer.music.off = !mixer.music.off; continue }
+            if page == .Title {
+                if (code == KEY_LEFT || code == 97) && skill > 1 { skill -= 1; play_sound(mut mixer, "PSTOP") }
+                if (code == KEY_RIGHT || code == 100) && skill < 5 { skill += 1; play_sound(mut mixer, "PSTOP") }
+                continue
+            }
+            if page != .Playing { continue }
+            if code == 9 { show_map = !show_map }
+            else if show_map && code == 91 { map_scale = std.f64.max(map_scale / 1.3, 0.03) }
+            else if show_map && code == 93 { map_scale = std.f64.min(map_scale * 1.3, 1.0) }
+            else if code == 13 || code == 101 { act = true }
+            else if code == 122 {
+                always_run = !always_run
+                say(mut g, if always_run { "Always run on." } else { "Always run off." })
+            }
+            else if code == 112 && g.cheat_len == 0 { paused = !paused; play_sound(mut mixer, "SWTCHN") }
+            else if code >= 49 && code <= 55 { select_weapon(mut g, (code - 48).to_u8()) }
+            if code == 114 && g.cheat_len == 0 { again = true }
+            if code < 128 { type_cheat(mut g, code.to_u8()) }
+        }
+        if !running { break }
+        let now = now_seconds()
+        if now < next_tic { continue }
+        if now - next_tic > 0.25 { next_tic = now }
+        next_tic += TIC
+
+        let size = terminal_size()
+        if size != d.size { fb = fit(mut d, scale); fit_mouse(mut mouse, size); melt.clear() }
+
+        let cmd = held_cmd(keys, now)
+        // taken every tic, so that moves made on another page do not pile up
+        mouse_cmd(mut mouse, mut cmd)
+        if always_run { cmd.run = !cmd.run }
+
+        let changed = false
+        if melt.is_empty() {
+            match page {
+                .Title => {
+                    if go {
+                        let .Some(new) = open_level(w, a, maps, map_no, new_player(), skill) else { return 1 }
+                        g = new
+                        page = .Playing
+                        changed = true
+                        play_sound(mut mixer, "PISTOL")
+                    }
+                }
+                .Playing => {
+                    if again || (g.player.health <= 0 && g.player.fallen > 30.0 && (act || go)) {
+                        let .Some(new) = open_level(w, a, maps, map_no, new_player(), skill) else { return 1 }
+                        g = new
+                        changed = true
+                        mixer.playing.clear()
+                    } else if !paused {
+                        cmd.act = act
+                        run_tic(mut g, cmd)
+                        hear(mut mixer, g)
+                    }
+                    if g.finished { page = .Between; between = 0; changed = true }
+                }
+                .Between => {
+                    between += 1
+                    // the figures rattle up, and land with a bang
+                    if between < 50 && between % 4 == 0 { play_sound(mut mixer, "PISTOL") }
+                    if between == 50 { play_sound(mut mixer, "BAREXP") }
+                    if go && between < 50 { between = 50; play_sound(mut mixer, "BAREXP") }
+                    else if go {
+                        play_sound(mut mixer, "SGCOCK")
+                        map_no = next_level(g.map_name, g.secret_exit, maps.len())
+                        let .Some(new) = open_level(w, a, maps, map_no, g.player, skill) else { return 1 }
+                        g = new
+                        page = .Playing
+                        changed = true
+                    }
+                }
+            }
+        }
+        play_song(mut mixer.music, match page {
+            .Title => "DM2TTL"
+            .Playing => map_song(g.map_name)
+            .Between => "DM2INT"
+        })
+        mixer.music.held = paused && page == .Playing
+        feed_speaker(mut speaker, mut mixer, now)
+        go = false
+        act = false
+        again = false
+        if changed { melt.push(start_melt(fb, now.to_u64())) }
+        match page {
+            .Title => draw_title(mut fb, a, skill)
+            .Playing => {
+                draw_game(mut fb, a, mut g, if show_map { map_scale } else { 0.0 })
+                if paused { draw_graphic(mut fb, a, "M_PAUSE", 126, 4) }
+            }
+            .Between => draw_intermission(mut fb, a, g, between)
+        }
+        if melt.len() > 0 && !melt_step(mut melt[0], mut fb) { melt.clear() }
+        show(mut d, fb, a, now)
+    }
+
+    0
+}
+
+/// Play Doom.
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Tty, std.sys.Env, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(std.sys.Env.var("DOOM2_WAD") ?? "assets/doom2.wad")?
+    let w = parse_wad(move data)
+    if std.sys.Env.var("PWAD") is .Some(path) {
+        if !add_wad(mut w, std.sys.Fs.read(path)?) {
+            std.sys.Stdio.eprintln("${path} is not a WAD file")
+            return 1
+        }
+    }
+    let a = build_assets(w)
+    let maps = map_lumps(w)
+    if maps.len() == 0 { return 1 }
+    let map_no = wanted_map(maps)
+    let skill = std.num.clamp(env_number("SKILL", 3.0).to_u64(), 1, 5).to_u8()
+    if std.sys.Env.var("DEMO") is .Some(v) { if v == "1" { return run_demo(w, a, maps[map_no].0) } }
+    if std.sys.Env.var("PICTURE").is_some() { return take_picture(w, a, maps, map_no, skill) }
+    if std.sys.Env.var("KEYPROBE").is_some() { return key_probe() }
+
+    let .Some(tty) = enter_raw() else { return no_terminal() }
+    let input = new_input()
+    let name = std.sys.Clock.now()
+    let talents = ask_talents(mut input, name)
+    // another screen, no cursor, and every key with its release
+    write_codes("~[?1049h~[?25l")
+    if talents.releases { write_codes("~[>11u") }
+    let mouse = new_mouse(std.f64.clamp(env_number("MOUSE", 1.0), 0.0, 10.0), talents.pixels)
+    // the mouse's moves, whether the window is in front, and a cross to aim with
+    if mouse.speed > 0.0 { write_codes("~[?1003h~[?1006h~[?1004h~[>1s~]22;crosshair~\\") }
+    if mouse.speed > 0.0 && talents.pixels { write_codes("~[?1016h") }
+    let volume = std.f64.clamp(env_number("VOLUME", 1.0), 0.0, 2.0)
+    let music = std.f64.clamp(env_number("MUSIC", 1.0), 0.0, 2.0)
+    let speaker = open_speaker(volume > 0.0 || music > 0.0)
+    let mixer = new_mixer(build_sounds(w), volume)
+    mixer.music = new_music(build_songs(w), music)
+    let code = play(w, a, maps, map_no, skill, mut input, mut mouse, talents, name, mut speaker, mut mixer)
+    close_speaker(move speaker)
+    if mouse.speed > 0.0 { write_codes("~[?1016l~[?1004l~[?1006l~[?1003l~[>0s~]22;~\\") }
+    if talents.releases { write_codes("~[<u") }
+    write_codes("~_Ga=d,d=A,q=2~\\~[0m~[?25h~[?1049l")
+    leave_raw(tty)
+    code
+}

@@ -1,0 +1,306 @@
+namespace blood_doom
+
+/// The bit of the weapon set for a weapon number.
+pub fn weapon_bit(w: u8) -> u32 {
+    if w < 1 || w > 9 { return 0 }
+    1u32 << (w - 1).to_u32()
+}
+
+/// The name of a weapon.
+pub fn weapon_name(w: u8) -> str {
+    match w {
+        1 => "FIST"
+        2 => "PISTOL"
+        3 => "SHOTGUN"
+        4 => "CHAINGUN"
+        5 => "ROCKET LAUNCHER"
+        6 => "PLASMA GUN"
+        7 => "CHAINSAW"
+        8 => "BFG 9000"
+        9 => "SUPER SHOTGUN"
+        _ => "NONE"
+    }
+}
+
+/// How a weapon goes through its frames when it fires.
+pub fn fire_script(w: u8) -> str {
+    match w {
+        1 => "B4 C4! D5 C4 B5"
+        2 => "A4 B6! C4 B5"
+        3 => "A3 A7! B5 C5 D4 C5 B5 A3 A7"
+        4 => "A4! B4!"
+        5 => "B8 B12! A1"
+        6 => "A3! B3"
+        7 => "A4! B4!"
+        8 => "A20 B10 B10! B20"
+        9 => "A3 A7! B7 C7 D7 E7 F7 G6 H6 A5"
+        _ => "A1"
+    }
+}
+
+/// The sprite of a weapon in the player's hands.
+pub fn weapon_sprite(w: u8) -> str {
+    match w {
+        1 => "PUNG"
+        2 => "PISG"
+        3 => "SHTG"
+        4 => "CHGG"
+        5 => "MISG"
+        6 => "PLSG"
+        7 => "SAWG"
+        8 => "BFGG"
+        _ => "SHT2"
+    }
+}
+
+/// The muzzle flash a weapon shows at a tic of its shot, if any.
+pub fn weapon_flash(w: u8, tic: f64) -> Option<(str, u64)> {
+    let (sprite, script, from): (str, str, f64) = match w {
+        2 => ("PISF", "A7", 4.0)
+        3 => ("SHTF", "A4 B3", 3.0)
+        4 => ("CHGF", "A4 B4", 0.0)
+        5 => ("MISF", "A3 B4 C4 D4", 8.0)
+        6 => ("PLSF", "A2 B2", 0.0)
+        8 => ("BFGF", "A11 B6", 20.0)
+        9 => ("SHT2", "I4 J3", 3.0)
+        _ => return .None
+    }
+    if tic < from { return .None }
+    let p = script_at(script, tic - from)
+    if p.over { return .None }
+    .Some((sprite, p.frame))
+}
+
+/// What a shot costs, and how much of it the player has.
+pub fn ammo_of(p: Player, w: u8) -> (i32, i32) {
+    match w {
+        2 | 4 => (1, p.bullets)
+        3 => (1, p.shells)
+        9 => (2, p.shells)
+        5 => (1, p.rockets)
+        6 => (1, p.cells)
+        8 => (40, p.cells)
+        _ => (0, 0)
+    }
+}
+
+/// Whether the player can fire a weapon.
+fn can_fire(p: Player, w: u8) -> bool {
+    let (cost, have) = ammo_of(p, w)
+    p.weapons & weapon_bit(w) != 0 && have >= cost
+}
+
+/// Give the player a weapon.
+pub fn give_weapon(mut g: Game, w: u8) {
+    g.player.weapons = g.player.weapons | weapon_bit(w)
+}
+
+/// Give the player every weapon and its ammo.
+pub fn give_all_weapons(mut g: Game) {
+    g.player.weapons = ALL_WEAPONS
+    g.player.bullets = 200
+    g.player.shells = 50
+    g.player.rockets = 50
+    g.player.cells = 300
+}
+
+/// Start changing to a weapon.
+pub fn hold_weapon(mut g: Game, w: u8) { g.player.next_weapon = w }
+
+/// Choose a weapon by its number key, if the player carries it.
+///
+/// 1 changes between the fist and the chainsaw, and 3 between the shotguns.
+pub fn select_weapon(mut g: Game, n: u8) {
+    let held = g.player.next_weapon
+    let has = g.player.weapons
+    let w = match n {
+        1 => if has & weapon_bit(WEAPON_CHAINSAW) != 0 && held != WEAPON_CHAINSAW { WEAPON_CHAINSAW } else { WEAPON_FIST }
+        3 => if has & weapon_bit(WEAPON_SUPER) != 0 && held != WEAPON_SUPER { WEAPON_SUPER } else { WEAPON_SHOTGUN }
+        7 => WEAPON_BFG
+        _ => n
+    }
+    if has & weapon_bit(w) == 0 { return }
+    hold_weapon(mut g, w)
+}
+
+/// The weapons in the order the wheel goes through them.
+const WHEEL_WEAPONS: [u8; 9] = [
+    WEAPON_FIST, WEAPON_CHAINSAW, WEAPON_PISTOL, WEAPON_SHOTGUN, WEAPON_SUPER
+    WEAPON_CHAINGUN, WEAPON_ROCKET, WEAPON_PLASMA, WEAPON_BFG
+]
+
+/// Change to the next weapon that can be fired, or the one before.
+pub fn cycle_weapon(mut g: Game, forward: bool) {
+    let at: u64 = 0
+    for i in 0u64..9 { if WHEEL_WEAPONS[i] == g.player.next_weapon { at = i } }
+    for _ in 0u64..8 {
+        at = (at + (if forward { 1 } else { 8 })) % 9
+        if can_fire(g.player, WHEEL_WEAPONS[at]) { hold_weapon(mut g, WHEEL_WEAPONS[at]); return }
+    }
+}
+
+/// The best weapon there is ammunition for, in Doom's order.
+fn best_weapon(p: Player) -> u8 {
+    for w in [WEAPON_PLASMA, WEAPON_SUPER, WEAPON_CHAINGUN, WEAPON_SHOTGUN, WEAPON_PISTOL, WEAPON_CHAINSAW, WEAPON_ROCKET, WEAPON_BFG] {
+        if can_fire(p, w) { return w }
+    }
+    WEAPON_FIST
+}
+
+/// Work the weapon in the player's hands for one tic.
+pub fn weapon_tic(mut g: Game, trigger: bool) {
+    let w = g.player.weapon
+    if g.player.health <= 0 {
+        g.player.lowered = std.f64.min(g.player.lowered + 6.0, 96.0)
+        return
+    }
+    if g.player.firing {
+        let script = fire_script(w)
+        let from = g.player.fire_tic
+        g.player.fire_tic = from + 1.0
+        for _ in 0..script_shots(script, from, from + 1.0) { shoot(mut g, w) }
+        if w == WEAPON_SUPER {
+            // opening it, loading it and closing it again
+            if from == 24.0 { player_noise(mut g, "DBOPN") }
+            if from == 38.0 { player_noise(mut g, "DBLOAD") }
+            if from == 51.0 { player_noise(mut g, "DBCLS") }
+        }
+        if !script_at(script, from + 1.0).over { return }
+        g.player.firing = false
+        if trigger && g.player.next_weapon == w && can_fire(g.player, w) {
+            g.player.refire = true
+            g.player.firing = true
+            g.player.fire_tic = 0.0
+        }
+        return
+    }
+    if g.player.next_weapon != w {
+        g.player.lowered = g.player.lowered + 6.0
+        if g.player.lowered >= 96.0 { g.player.lowered = 96.0; g.player.weapon = g.player.next_weapon
+            if g.player.weapon == WEAPON_CHAINSAW { player_noise(mut g, "SAWUP") }
+        }
+        return
+    }
+    if g.player.lowered > 0.0 { g.player.lowered = std.f64.max(g.player.lowered - 6.0, 0.0); return }
+    if !trigger {
+        if w == WEAPON_CHAINSAW && g.tic % 8 == 0 { player_noise(mut g, "SAWIDL") }
+        g.player.refire = false
+        return
+    }
+    fire_weapon(mut g)
+}
+
+/// Pull the trigger, or change to another weapon when this one is empty.
+pub fn fire_weapon(mut g: Game) {
+    if g.player.firing { return }
+    if !can_fire(g.player, g.player.weapon) {
+        hold_weapon(mut g, best_weapon(g.player))
+        return
+    }
+    g.player.firing = true
+    g.player.fire_tic = 0.0
+    // the BFG is heard long before it lets go
+    if g.player.weapon == WEAPON_BFG { player_noise(mut g, "BFG") }
+    make_noise(mut g)
+}
+
+/// Let one shot go.
+fn shoot(mut g: Game, w: u8) {
+    if !can_fire(g.player, w) { return }
+    let (cost, _) = ammo_of(g.player, w)
+    match w {
+        2 | 4 => g.player.bullets = g.player.bullets - cost
+        3 | 9 => g.player.shells = g.player.shells - cost
+        5 => g.player.rockets = g.player.rockets - cost
+        6 | 8 => g.player.cells = g.player.cells - cost
+        _ => {}
+    }
+    make_noise(mut g)
+    let p = g.player
+    let bites = (w == WEAPON_FIST || w == WEAPON_CHAINSAW) && aim(g, p.x, p.y, p.z + 36.0, p.angle, 65.0, TARGET_PLAYER).is_some()
+    player_noise(mut g, match w {
+        1 => if bites { "PUNCH" } else { "" }
+        7 => if bites { "SAWHIT" } else { "SAWFUL" }
+        2 | 4 => "PISTOL"
+        3 => "SHOTGN"
+        9 => "DSHTGN"
+        _ => ""
+    })
+    let steady = !g.player.refire && !(w == WEAPON_CHAINGUN && g.player.fire_tic > 1.0)
+    match w {
+        1 | 7 => {
+            let damage = 2 * (1 + random_below(mut g, 10).to_i32())
+            if w == WEAPON_FIST && g.player.berserk { damage = damage * 10 }
+            player_shot(mut g, 1, damage, 0.05, 0.0, 65.0)
+        }
+        2 | 4 => player_shot(mut g, 1, 0, if steady { 0.0 } else { 0.0977 }, 0.0, 2048.0)
+        3 => player_shot(mut g, 7, 0, 0.0977, 0.0, 2048.0)
+        9 => player_shot(mut g, 20, 0, 0.1954, 0.1245, 2048.0)
+        5 => throw_from_player(mut g, MISSILE_ROCKET)
+        6 => throw_from_player(mut g, MISSILE_PLASMA)
+        _ => throw_from_player(mut g, MISSILE_BFG)
+    }
+}
+
+/// The slope to shoot at: at the nearest thing in the sights, if any, and
+/// otherwise the way the player is looking.
+fn player_aim(g: Game, range: f64) -> f64 {
+    let p = g.player
+    for off in [0.0f64, 0.0982, -0.0982] {
+        if aim(g, p.x, p.y, p.z + 36.0, p.angle + off, std.f64.min(range, 1024.0), TARGET_PLAYER) is .Some(slope) { return slope }
+    }
+    std.f64.tan(p.pitch)
+}
+
+/// Fire pellets from the player's eyes. A damage of 0 is rolled as a bullet.
+fn player_shot(mut g: Game, pellets: u64, damage: i32, spread: f64, rise: f64, range: f64) {
+    let slope = player_aim(g, range)
+    let p = g.player
+    for _ in 0..pellets {
+        let angle = p.angle + random_spread(mut g) * spread
+        let up = slope + random_spread(mut g) * rise
+        let hit = if damage > 0 { damage } else { 5 * (1 + random_below(mut g, 3).to_i32()) }
+        line_attack(mut g, p.x, p.y, p.z + 36.0, angle, up, range, hit, TARGET_PLAYER)
+    }
+}
+
+/// Throw a missile from the player's hands.
+fn throw_from_player(mut g: Game, kind: u8) {
+    let slope = player_aim(g, 1024.0)
+    let p = g.player
+    let _ = launch(mut g, kind, p.x, p.y, p.z + 32.0, p.angle, slope, TARGET_PLAYER, TARGET_NONE)
+}
+
+/// Wake the monsters that can hear the player.
+///
+/// Sound spreads from sector to sector through every gap, and gets through
+/// one line that muffles it but not two.
+pub fn make_noise(mut g: Game) {
+    let n = g.level.sectors.len()
+    let heard: Vec<u8> = Vec.filled<u8>(n, 0)
+    let queue: Vec<(u32, u8)> = Vec.new()
+    queue.push((g.player.sector, 2))
+    let head: u64 = 0
+    while head < queue.len() {
+        let (s, loud) = queue[head]
+        head += 1
+        if heard[s.to_u64()] >= loud { continue }
+        heard[s.to_u64()] = loud
+        for li in g.level.sector_lines[s.to_u64()] {
+            let ld = g.level.lines[li.to_u64()]
+            if ld.back_sector < 0 { continue }
+            let other = if ld.front_sector == s.to_i32() { ld.back_sector } else { ld.front_sector }
+            let a = g.level.sectors[s.to_u64()]
+            let b = g.level.sectors[other.to_u64()]
+            if std.f64.min(a.ceil_h, b.ceil_h) <= std.f64.max(a.floor_h, b.floor_h) { continue }
+            let next = if ld.flags & 64 != 0 { loud - 1 } else { loud }
+            if next > 0 && heard[other.to_u64()] < next { queue.push((other.to_u32(), next)) }
+        }
+    }
+    for i in 0..g.actors.len() {
+        if !is_monster(g.actors[i].kind) || g.actors[i].state != ACTOR_ALIVE || g.actors[i].ai != AI_IDLE || g.actors[i].ambush { continue }
+        if g.targets_off || heard[sector_under(g.level, g.actors[i].x, g.actors[i].y).to_u64()] == 0 { continue }
+        wake(mut g, i, TARGET_PLAYER)
+        sight_noise(mut g, i)
+    }
+}

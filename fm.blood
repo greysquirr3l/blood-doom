@@ -1,0 +1,266 @@
+namespace blood_doom
+
+// The sound chip: an OPL2, as on an AdLib or a Sound Blaster card.
+//
+// Each voice has two operators, which are sine waves with an envelope. The
+// first, the modulator, bends the phase of the second, the carrier, and that
+// makes the timbre. The chip has no multiplier: it adds logarithms, and looks
+// up what they stand for. This does the same, so that it sounds the same.
+
+/// How many samples a second the chip makes.
+pub const FM_RATE: f64 = 49716.0
+/// An envelope this high is silent. Each step is 0.1875 dB.
+const ENV_OFF: i32 = 511
+
+/// Where an envelope is.
+const ENV_ATTACK: u8 = 0
+const ENV_DECAY: u8 = 1
+const ENV_SUSTAIN: u8 = 2
+const ENV_RELEASE: u8 = 3
+
+/// How many times the voice's frequency an operator runs at, doubled.
+const MULTIPLES: [u32; 16] = [1, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 20, 24, 24, 30, 30]
+/// How much quieter high notes are, by the top four bits of the frequency.
+const KEY_LEVELS: [i32; 16] = [0, 32, 40, 45, 48, 51, 53, 55, 56, 58, 59, 60, 61, 62, 63, 64]
+/// Which of eight turns an envelope moves on, by the low bits of its rate.
+const ENV_TURNS: [u32; 4] = [0xAA, 0xBA, 0xEE, 0xFE]
+
+/// The settings of one operator.
+@derive(Copy)
+pub struct Timbre {
+    pub tremolo: bool
+    pub vibrato: bool
+    /// Whether it holds its level for as long as the key is down.
+    pub holds: bool
+    /// Whether high notes go through their envelope faster.
+    pub hurries: bool
+    pub multiple: u32
+    pub attack: i32
+    pub decay: i32
+    pub sustain: i32
+    pub release: i32
+    pub wave: u8
+    /// How much quieter high notes are, as the chip codes it.
+    pub key_level: u8
+    pub level: i32
+}
+
+/// The settings of a voice.
+@derive(Copy)
+pub struct Patchwork {
+    pub modulator: Timbre
+    pub carrier: Timbre
+    /// How much of the modulator's output goes back into it.
+    pub feedback: u32
+    /// Whether the two are heard side by side.
+    pub additive: bool
+    /// What is added to a note before it is played.
+    pub offset: i32
+}
+
+/// An operator at work.
+pub struct Operator {
+    pub t: Timbre
+    phase: u32
+    pub env: i32
+    stage: u8
+    /// The level it is set to, and what the note's height takes off it.
+    level: i32
+    /// The last two samples.
+    out: i32
+    before: i32
+}
+
+/// A voice at work.
+pub struct FmVoice {
+    pub on: bool
+    pub first: Operator
+    pub second: Operator
+    pub feedback: u32
+    pub additive: bool
+    pub number: u32
+    pub block: u32
+    /// How loud it is on each side.
+    pub left: f64
+    pub right: f64
+    /// What is playing it: a channel of the song, a key, and the instrument.
+    pub channel: u8
+    pub key: u8
+    pub note: i32
+    pub loud: u8
+    pub instrument: u64
+    /// Whether it is the second voice of an instrument that has two.
+    pub extra: bool
+}
+
+/// The chip.
+pub struct Fm {
+    pub voices: Vec<FmVoice>
+    clock: u32
+    /// The logarithm of a quarter of a sine wave, and the way back.
+    sine: Vec<i32>
+    power: Vec<i32>
+}
+
+/// The settings of an operator that says nothing.
+pub fn no_timbre() -> Timbre {
+    Timbre { tremolo: false, vibrato: false, holds: false, hurries: false, multiple: 2, attack: 0, decay: 0, sustain: 0, release: 15, wave: 0, key_level: 0, level: 63 }
+}
+
+fn new_operator() -> Operator {
+    Operator { t: no_timbre(), phase: 0, env: ENV_OFF, stage: ENV_RELEASE, level: 0, out: 0, before: 0 }
+}
+
+/// A chip with a number of voices, all silent.
+pub fn new_fm(voices: u64) -> Fm {
+    let f = Fm { voices: Vec.new(), clock: 0, sine: Vec.new(), power: Vec.new() }
+    for _ in 0..voices {
+        f.voices.push(FmVoice {
+            on: false, first: new_operator(), second: new_operator(), feedback: 0, additive: false, number: 0, block: 0
+            left: 1.0, right: 1.0, channel: 0, key: 0, note: 0, loud: 0, instrument: 0, extra: false
+        })
+    }
+    for i in 0u64..256 {
+        f.sine.push((-std.f64.log2(std.f64.sin((i.to_f64() + 0.5) * std.f64.PI / 512.0)) * 256.0 + 0.5).to_i32())
+        f.power.push((std.f64.pow(2.0, (255 - i).to_f64() / 256.0) * 1024.0 + 0.5).to_i32())
+    }
+    f
+}
+
+/// Read an operator's settings, in the order GENMIDI has them.
+pub fn read_timbre(d: [u8], at: u64) -> Timbre {
+    let a = d[at]
+    Timbre {
+        tremolo: a & 0x80 != 0, vibrato: a & 0x40 != 0, holds: a & 0x20 != 0, hurries: a & 0x10 != 0
+        multiple: MULTIPLES[(a & 15).to_u64()]
+        attack: (d[at + 1] >> 4).to_i32(), decay: (d[at + 1] & 15).to_i32()
+        sustain: (d[at + 2] >> 4).to_i32(), release: (d[at + 2] & 15).to_i32()
+        wave: d[at + 3] & 3, key_level: d[at + 4] >> 6, level: (d[at + 5] & 63).to_i32()
+    }
+}
+
+/// Set a voice to a pitch, in cycles a second.
+pub fn tune(mut v: FmVoice, pitch: f64) {
+    let n = pitch * 1048576.0 / FM_RATE
+    v.block = 0
+    while n >= 1023.5 && v.block < 7 { n = n / 2.0; v.block += 1 }
+    v.number = std.num.min((n + 0.5).to_u32(), 1023)
+}
+
+/// Set how loud the two operators are, from 63, silent, to 0.
+pub fn set_levels(mut v: FmVoice, first: i32, second: i32) {
+    v.first.level = (first << 2) + key_damping(v, v.first.t.key_level)
+    v.second.level = (second << 2) + key_damping(v, v.second.t.key_level)
+}
+
+/// How much a note's height takes off an operator.
+fn key_damping(v: FmVoice, code: u8) -> i32 {
+    if code == 0 { return 0 }
+    let d = std.num.max((KEY_LEVELS[(v.number >> 6).to_u64()] << 2) - ((8 - v.block.to_i32()) << 5), 0)
+    match code { 1 => d >> 1, 2 => d >> 2, _ => d }
+}
+
+/// Press a voice's key.
+pub fn key_on(mut v: FmVoice) {
+    v.on = true
+    strike_operator(mut v.first)
+    strike_operator(mut v.second)
+}
+
+fn strike_operator(mut o: Operator) {
+    o.phase = 0
+    o.stage = ENV_ATTACK
+}
+
+/// Let a voice's key go.
+pub fn key_off(mut v: FmVoice) {
+    v.on = false
+    v.first.stage = ENV_RELEASE
+    v.second.stage = ENV_RELEASE
+}
+
+/// Whether nothing more will be heard of a voice.
+pub fn is_spent(v: FmVoice) -> bool {
+    !v.on && v.second.env >= ENV_OFF && (!v.additive || v.first.env >= ENV_OFF)
+}
+
+/// Move an envelope on by one sample.
+fn step_envelope(mut o: Operator, clock: u32, number: u32, block: u32) {
+    let set: i32 = match o.stage {
+        ENV_ATTACK => o.t.attack
+        ENV_DECAY => o.t.decay
+        ENV_SUSTAIN => if o.t.holds { 0 } else { o.t.release }
+        _ => o.t.release
+    }
+    if o.stage == ENV_DECAY && o.env >> 4 >= (if o.t.sustain == 15 { 31 } else { o.t.sustain }) { o.stage = ENV_SUSTAIN; return }
+    if o.stage == ENV_ATTACK && o.env == 0 { o.stage = ENV_DECAY; return }
+    if set == 0 { return }
+    let height = (block << 1) | (number >> 9)
+    let rate = std.num.min(set.to_u32() * 4 + (if o.t.hurries { height } else { height >> 2 }), 63)
+    let fast = rate >> 2
+    if o.stage == ENV_ATTACK && fast == 15 { o.env = 0; return }
+    // slow envelopes only move now and then
+    let wait: u32 = if fast < 12 { 12 - fast } else { 0 }
+    if clock & ((1u32 << wait) - 1) != 0 { return }
+    let turn = ENV_TURNS[(rate & 3).to_u64()] >> ((clock >> wait) & 7) & 1
+    let by: i32 = if fast < 13 { turn.to_i32() } else if fast == 15 { 4 } else {
+        // the fastest move every time, and twice as far on some turns
+        let more = match rate & 3 { 0 => 0u32, 1 => 0x88u32, 2 => 0xAAu32, _ => 0xEEu32 }
+        (1 + (more >> (clock & 7) & 1).to_i32()) << (fast - 13).to_i32()
+    }
+    if by == 0 { return }
+    if o.stage == ENV_ATTACK { o.env = std.num.max(o.env + ((-o.env - 1) * by >> 3), 0) }
+    else { o.env = std.num.min(o.env + by, ENV_OFF) }
+}
+
+/// The next sample of an operator, with its phase pushed along by `bend`.
+fn step_operator(mut o: Operator, sine: Vec<i32>, power: Vec<i32>, clock: u32, number: u32, block: u32, bend: i32) -> i32 {
+    let n = number
+    if o.t.vibrato {
+        // up and down by a seventh of a semitone, in eight steps
+        let at = clock >> 10 & 7
+        let sway = number >> 7
+        if at & 3 == 0 { sway = 0 } else if at & 1 != 0 { sway = sway >> 1 }
+        sway = sway >> 1
+        n = if at & 4 != 0 { number - sway } else { number + sway }
+    }
+    let level = o.env + o.level
+    if o.t.tremolo {
+        let at = (clock >> 6) % 210
+        level += ((if at < 105 { at } else { 210 - at }) >> 4).to_i32()
+    }
+    let p = (((o.phase >> 9).to_i32() + bend) & 1023).to_u32()
+    o.phase = (o.phase + (((n << block) >> 1) * o.t.multiple >> 1)) & 0x7FFFF
+    step_envelope(mut o, clock, number, block)
+    o.before = o.out
+    o.out = 0
+    if level >= ENV_OFF { return 0 }
+    let back = p & 512 != 0
+    // some waves leave out a half or the falling quarters
+    if (o.t.wave == 1 && back) || (o.t.wave == 3 && p & 256 != 0) { return 0 }
+    let i = (if p & 256 != 0 { 255 - (p & 255) } else { p & 255 }).to_u64()
+    let t = sine[i] + (level << 3)
+    if t >= 0x1A00 { return 0 }
+    let s = (power[(t & 255).to_u64()] << 1) >> (t >> 8)
+    o.out = if back && o.t.wave == 0 { -s } else { s }
+    o.out
+}
+
+/// The next sample of the chip, for the left and the right.
+pub fn fm_sample(mut f: Fm) -> (f64, f64) {
+    let left: f64 = 0.0
+    let right: f64 = 0.0
+    f.clock = (f.clock + 1) % 0x6900000
+    for i in 0..f.voices.len() {
+        if is_spent(f.voices[i]) { continue }
+        let (number, block) = (f.voices[i].number, f.voices[i].block)
+        let echo = if f.voices[i].feedback == 0 { 0 } else { (f.voices[i].first.out + f.voices[i].first.before) >> (9 - f.voices[i].feedback.to_i32()) }
+        let a = step_operator(mut f.voices[i].first, f.sine, f.power, f.clock, number, block, echo)
+        let side = f.voices[i].additive
+        let b = step_operator(mut f.voices[i].second, f.sine, f.power, f.clock, number, block, if side { 0 } else { a })
+        let s = (if side { a + b } else { b }).to_f64()
+        left += s * f.voices[i].left
+        right += s * f.voices[i].right
+    }
+    (left, right)
+}

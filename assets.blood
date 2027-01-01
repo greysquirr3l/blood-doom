@@ -1,0 +1,343 @@
+namespace blood_doom
+
+/// No texture, no flat, no sprite.
+pub const NO_ID: u32 = 0xFFFFFFFF
+
+/// A decoded image in palette indices, one column after another.
+///
+/// Entry 0 means "see through". The picture's own black pixels, which Doom
+/// also stores as 0, are moved to entry 247, the palette's second black.
+pub struct Tex {
+    pub width: u32
+    pub height: u32
+    pub pixels: Vec<u8>
+}
+
+/// A patch: an image and the place of its origin.
+pub struct Patch {
+    pub tex: Tex
+    pub left: i32
+    pub top: i32
+}
+
+/// One frame of a sprite: the patch for each of the eight sides it can be
+/// seen from, and whether that patch is mirrored.
+@derive(Copy)
+pub struct SpriteFrame {
+    pub patch: [u32; 8]
+    pub flip: [bool; 8]
+}
+
+/// The frames of a sprite, in order: frame A is 0, B is 1 and so on.
+pub struct SpriteSet {
+    pub frames: Vec<SpriteFrame>
+}
+
+/// Everything a renderer needs from a WAD.
+pub struct Assets {
+    /// The first palette, as 0x00RRGGBB.
+    pub palette: Vec<u32>
+    /// All fourteen palettes: normal, pain, pickup and radiation suit.
+    pub palettes: Vec<u32>
+    /// The 34 light levels, 256 entries each.
+    pub colormap: Vec<u8>
+    pub textures: Vec<Tex>
+    pub texture_ids: Map<str, u32>
+    /// For each texture, its animation as `first << 8 | length`, or 0.
+    pub texture_anim: Vec<u32>
+    pub flats: Vec<Tex>
+    pub flat_ids: Map<str, u32>
+    pub flat_anim: Vec<u32>
+    pub patches: Vec<Patch>
+    pub sprites: Vec<SpriteSet>
+    pub sprite_ids: Map<str, u32>
+    /// Status bar, font and menu pictures by lump name, into `patches`.
+    pub graphics: Map<str, u32>
+    /// The flat that stands for the sky.
+    pub sky_flat: u32
+}
+
+/// A palette index that is not the see-through one.
+fn solid_index(c: u8) -> u8 {
+    if c == 0 { 247 } else { c }
+}
+
+/// Decode one column of posts into the pixel buffer.
+fn decode_column(data: [u8], at0: u64, height: u64, x: u64, mut pixels: Vec<u8>) {
+    let at = at0
+    loop {
+        if at + 1 >= data.len() { break }
+        let top: u64 = data[at].to_u64()
+        if top == 255 { break }
+        let len: u64 = data[at + 1].to_u64()
+        for i in 0..len {
+            if top + i < height {
+                pixels[x * height + top + i] = solid_index(data[at + 3 + i])
+            }
+        }
+        at += 4 + len
+    }
+}
+
+/// Decode a patch or sprite lump: an eight byte header, a column directory
+/// and the columns themselves.
+pub fn decode_patch_full(w: Wad, index: u64) -> Patch {
+    let base: u64 = w.lumps[index].offset.to_u64()
+    let width: u64 = u16le(w.data, base).to_u64()
+    let height: u64 = u16le(w.data, base + 2).to_u64()
+    let left = i16le(w.data, base + 4).to_i32()
+    let top = i16le(w.data, base + 6).to_i32()
+    let pixels: Vec<u8> = Vec.filled<u8>(width * height, 0)
+    for x in 0..width {
+        let colofs: u64 = u32le(w.data, base + 8 + x * 4).to_u64()
+        decode_column(w.data, base + colofs, height, x, mut pixels)
+    }
+    Patch { tex: Tex { width: width.to_u32(), height: height.to_u32(), pixels: pixels }, left: left, top: top }
+}
+
+/// Put a patch onto a texture, at the place the texture asks for.
+///
+/// The patch's own origin is for sprites; a texture ignores it.
+fn blit_patch(mut canvas: Vec<u8>, patch: Patch, width: u64, height: u64, origin_x: i64, origin_y: i64) {
+    let pw = patch.tex.width.to_i64()
+    let ph = patch.tex.height.to_i64()
+    for x in 0..pw {
+        let tx = origin_x + x
+        if tx < 0 || tx >= width.to_i64() { continue }
+        for y in 0..ph {
+            let ty = origin_y + y
+            if ty < 0 || ty >= height.to_i64() { continue }
+            let value = patch.tex.pixels[(x * ph + y).to_u64()]
+            if value != 0 { canvas[tx.to_u64() * height + ty.to_u64()] = value }
+        }
+    }
+}
+
+/// The fourteen 256 colour palettes, as 0x00RRGGBB values.
+fn build_palettes(w: Wad) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(14 * 256)
+    let at = match find_lump(w, "PLAYPAL") { .Some(i) => i, .None => return out }
+    let base: u64 = w.lumps[at].offset.to_u64()
+    for i in 0..(w.lumps[at].size.to_u64() / 3) {
+        let r: u32 = w.data[base + i * 3].to_u32()
+        let g: u32 = w.data[base + i * 3 + 1].to_u32()
+        let b: u32 = w.data[base + i * 3 + 2].to_u32()
+        out.push((r << 16) | (g << 8) | b)
+    }
+    out
+}
+
+/// Wall textures from TEXTURE1.
+///
+/// Doom II stores an offset table, then one definition per texture: a name,
+/// a masked flag, a size, a patch count and that many patch records. A patch
+/// record names a PNAMES entry, which in turn names the patch lump.
+fn build_textures(w: Wad) -> (Vec<Tex>, Map<str, u32>) {
+    let texs: Vec<Tex> = Vec.new()
+    let ids: Map<str, u32> = Map.new()
+    let pnames: Vec<str> = match find_lump(w, "PNAMES") {
+        .Some(i) => {
+            let base: u64 = w.lumps[i].offset.to_u64()
+            let count: u64 = u32le(w.data, base).to_u64()
+            let out: Vec<str> = Vec.with_capacity<str>(count)
+            for i in 0..count { out.push(lump_name(w.data, base + 4 + i * 8)) }
+            out
+        }
+        .None => return (texs, ids)
+    }
+    let by_name: Map<str, u64> = Map.new()
+    for i in 0..w.lumps.len() {
+        let n = upper(w.lumps[i].name.clone())
+        if !by_name.contains(n.clone()) { by_name.insert(n, i) }
+    }
+    let at = match find_lump(w, "TEXTURE1") { .Some(i) => i, .None => return (texs, ids) }
+    let base: u64 = w.lumps[at].offset.to_u64()
+    let count: u64 = u32le(w.data, base).to_u64()
+    for i in 0..count {
+        let def: u64 = base + u32le(w.data, base + 4 + i * 4).to_u64()
+        let name = lump_name(w.data, def)
+        let width: u64 = u16le(w.data, def + 12).to_u64()
+        let height: u64 = u16le(w.data, def + 14).to_u64()
+        let numpatches: u64 = u16le(w.data, def + 20).to_u64()
+        let canvas: Vec<u8> = Vec.filled<u8>(width * height, 0)
+        for p in 0..numpatches {
+            let rec: u64 = def + 22 + p * 10
+            let origin_x = i16le(w.data, rec).to_i64()
+            let origin_y = i16le(w.data, rec + 2).to_i64()
+            let patchnum: u64 = u16le(w.data, rec + 4).to_u64()
+            if patchnum >= pnames.len() { continue }
+            let lump = match by_name.lookup(upper(pnames[patchnum].clone())) { .Some(v) => v, .None => continue }
+            let patch = decode_patch_full(w, lump)
+            blit_patch(mut canvas, patch, width, height, origin_x, origin_y)
+        }
+        ids.insert(upper(name), texs.len().to_u32())
+        texs.push(Tex { width: width.to_u32(), height: height.to_u32(), pixels: canvas })
+    }
+    (texs, ids)
+}
+
+/// Floor and ceiling flats, stored between F_START and F_END, row by row.
+fn build_flats(w: Wad) -> (Vec<Tex>, Map<str, u32>) {
+    let flats: Vec<Tex> = Vec.new()
+    let ids: Map<str, u32> = Map.new()
+    let start = match find_lump(w, "F_START") { .Some(i) => i, .None => return (flats, ids) }
+    let end = match find_lump(w, "F_END") { .Some(i) => i, .None => return (flats, ids) }
+    for i in start..end {
+        // the markers inside the range hold no picture
+        if w.lumps[i].size < 4096 { continue }
+        let base: u64 = w.lumps[i].offset.to_u64()
+        ids.insert(upper(w.lumps[i].name.clone()), flats.len().to_u32())
+        flats.push(Tex { width: 64, height: 64, pixels: w.data[base..base + 4096].to_vec() })
+    }
+    (flats, ids)
+}
+
+/// The walls that move: the first and the last frame of each.
+const WALL_ANIMS: [str; 26] = [
+    "BLODGR1", "BLODGR4", "SLADRIP1", "SLADRIP3", "BLODRIP1", "BLODRIP4", "FIREWALA", "FIREWALL",
+    "GSTFONT1", "GSTFONT3", "FIRELAV3", "FIRELAVA", "FIREMAG1", "FIREMAG3", "FIREBLU1", "FIREBLU2",
+    "ROCKRED1", "ROCKRED3", "BFALL1", "BFALL4", "SFALL1", "SFALL4", "WFALL1", "WFALL4",
+    "DBRAIN1", "DBRAIN4"
+]
+
+/// The floors that move: the first and the last frame of each.
+const FLAT_ANIMS: [str; 18] = [
+    "NUKAGE1", "NUKAGE3", "FWATER1", "FWATER4", "SWATER1", "SWATER4", "LAVA1", "LAVA4",
+    "BLOOD1", "BLOOD3", "RROCK05", "RROCK08", "SLIME01", "SLIME04", "SLIME05", "SLIME08",
+    "SLIME09", "SLIME12"
+]
+
+/// The animation every picture belongs to, as `first << 8 | length`.
+fn build_anims(names: [str], ids: Map<str, u32>, count: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled<u32>(count, 0)
+    let i: u64 = 0
+    while i + 1 < names.len() {
+        let first = ids.lookup(names[i].clone())
+        let last = ids.lookup(names[i + 1].clone())
+        i += 2
+        match (first, last) {
+            (.Some(a), .Some(b)) => {
+                if b > a {
+                    for k in a..b + 1 { out[k.to_u64()] = (a << 8) | (b - a + 1) }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The picture an animated one shows at a tic.
+pub fn animated(anims: Vec<u32>, id: u32, tic: u64) -> u32 {
+    let an = anims[id.to_u64()]
+    if an == 0 { return id }
+    let first = an >> 8
+    let len = an & 255
+    first + ((id - first) + ((tic / 8) % len.to_u64()).to_u32()) % len
+}
+
+/// Put one patch into a sprite, for one rotation or for all of them.
+fn add_rotation(mut set: SpriteSet, frame_char: u8, rot_char: u8, patch: u32, flip: bool) {
+    if frame_char < 65 || rot_char < 48 || rot_char > 56 { return }
+    let f: u64 = (frame_char - 65).to_u64()
+    while set.frames.len() <= f {
+        set.frames.push(SpriteFrame { patch: [NO_ID; 8], flip: [false; 8] })
+    }
+    if rot_char == 48 {
+        for r in 0u64..8 {
+            set.frames[f].patch[r] = patch
+            set.frames[f].flip[r] = flip
+        }
+        return
+    }
+    let r: u64 = (rot_char - 49).to_u64()
+    set.frames[f].patch[r] = patch
+    set.frames[f].flip[r] = flip
+}
+
+/// Sprite frames, stored between S_START and S_END.
+///
+/// A lump is named for its sprite, its frame and the side it is seen from:
+/// TROOA1 is the imp's frame A from the front, and TROOA2A8 is frame A from
+/// side 2 and, mirrored, from side 8. Side 0 is the same from everywhere.
+fn build_sprites(w: Wad, mut patches: Vec<Patch>) -> (Vec<SpriteSet>, Map<str, u32>) {
+    let sets: Vec<SpriteSet> = Vec.new()
+    let ids: Map<str, u32> = Map.new()
+    let start = match find_lump(w, "S_START") { .Some(i) => i, .None => return (sets, ids) }
+    let end = match find_lump(w, "S_END") { .Some(i) => i, .None => return (sets, ids) }
+    for i in start..end {
+        let name = upper(w.lumps[i].name.clone())
+        if name.len() < 6 || w.lumps[i].size < 12 { continue }
+        let key = name[0..4].clone()
+        let index = match ids.lookup(key.clone()) {
+            .Some(v) => v
+            .None => {
+                let n = sets.len().to_u32()
+                ids.insert(key.clone(), n)
+                sets.push(SpriteSet { frames: Vec.new() })
+                n
+            }
+        }
+        let patch = patches.len().to_u32()
+        patches.push(decode_patch_full(w, i))
+        add_rotation(mut sets[index.to_u64()], name.byte(4), name.byte(5), patch, false)
+        if name.len() >= 8 {
+            add_rotation(mut sets[index.to_u64()], name.byte(6), name.byte(7), patch, true)
+        }
+    }
+    (sets, ids)
+}
+
+/// Whether a lump is a picture the status bar or a full screen page uses.
+fn is_graphic(name: str) -> bool {
+    if name.starts_with("STBAR") || name.starts_with("STT") || name.starts_with("STYS") { return true }
+    if name.starts_with("STG") || name.starts_with("STARMS") || name.starts_with("STKEYS") { return true }
+    if name.starts_with("STF") || name.starts_with("STCFN") { return true }
+    if name.starts_with("WI") || name.starts_with("CWILV") { return true }
+    name == "TITLEPIC" || name == "INTERPIC" || name == "M_PAUSE" || name == "M_DOOM"
+}
+
+/// The pictures of the status bar, the font and the full screen pages.
+fn build_graphics(w: Wad, mut patches: Vec<Patch>) -> Map<str, u32> {
+    let ids: Map<str, u32> = Map.new()
+    for i in 0..w.lumps.len() {
+        let name = w.lumps[i].name.clone()
+        if !is_graphic(name) || w.lumps[i].size < 12 { continue }
+        ids.insert(name, patches.len().to_u32())
+        patches.push(decode_patch_full(w, i))
+    }
+    ids
+}
+
+/// Decode every asset a level needs.
+pub fn build_assets(w: Wad) -> Assets {
+    let palettes = build_palettes(w)
+    let (textures, texture_ids) = build_textures(w)
+    let (flats, flat_ids) = build_flats(w)
+    let patches: Vec<Patch> = Vec.new()
+    let (sprites, sprite_ids) = build_sprites(w, mut patches)
+    let graphics = build_graphics(w, mut patches)
+    let colormap: Vec<u8> = match find_lump(w, "COLORMAP") {
+        .Some(i) => lump_bytes(w, i).to_vec()
+        .None => Vec.filled<u8>(34 * 256, 0)
+    }
+    let texture_anim = build_anims(WALL_ANIMS, texture_ids, textures.len())
+    let flat_anim = build_anims(FLAT_ANIMS, flat_ids, flats.len())
+    let sky_flat = flat_ids.lookup("F_SKY1") ?? NO_ID
+    Assets {
+        palette: palettes[0..256].to_vec()
+        palettes: palettes
+        colormap: colormap
+        textures: textures
+        texture_ids: texture_ids
+        texture_anim: texture_anim
+        flats: flats
+        flat_ids: flat_ids
+        flat_anim: flat_anim
+        patches: patches
+        sprites: sprites
+        sprite_ids: sprite_ids
+        graphics: graphics
+        sky_flat: sky_flat
+    }
+}

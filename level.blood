@@ -1,0 +1,469 @@
+namespace blood_doom
+
+/// A map vertex.
+@derive(Copy)
+pub struct Vertex {
+    pub x: f64
+    pub y: f64
+}
+
+/// Line flags.
+pub const LINE_BLOCKS: u16 = 1
+pub const LINE_BLOCKS_MONSTERS: u16 = 2
+pub const LINE_TWO_SIDED: u16 = 4
+pub const LINE_UPPER_UNPEGGED: u16 = 8
+pub const LINE_LOWER_UNPEGGED: u16 = 16
+pub const LINE_SECRET: u16 = 32
+pub const LINE_HIDDEN: u16 = 128
+
+/// A node child with this bit set is a subsector.
+pub const LEAF: u32 = 0x8000
+
+/// A map line: two vertices, a special and the sides that face it.
+@derive(Copy)
+pub struct Linedef {
+    pub v1: u32
+    pub v2: u32
+    pub flags: u16
+    pub special: u16
+    pub tag: u16
+    pub front: i32
+    pub back: i32
+    /// The sectors on the two sides, or -1.
+    pub front_sector: i32
+    pub back_sector: i32
+    /// The box the line fits in.
+    pub min_x: f64
+    pub max_x: f64
+    pub min_y: f64
+    pub max_y: f64
+    /// Set once the player has seen the line, for the automap.
+    pub seen: bool
+}
+
+/// A map side: the textures of one face of a line and the sector behind it.
+pub struct Sidedef {
+    pub x_off: i32
+    pub y_off: i32
+    pub upper: str
+    pub lower: str
+    pub middle: str
+    pub sector: u32
+    pub upper_id: u32
+    pub lower_id: u32
+    pub middle_id: u32
+}
+
+/// A map sector: the floor and ceiling of one region.
+pub struct Sector {
+    pub floor_h: f64
+    pub ceil_h: f64
+    pub floor_tex: str
+    pub ceil_tex: str
+    pub light: i32
+    pub special: u16
+    pub tag: u16
+    pub floor_id: u32
+    pub ceil_id: u32
+}
+
+/// A piece of a line, cut where the BSP cuts it.
+@derive(Copy)
+pub struct Seg {
+    pub v1: u32
+    pub v2: u32
+    pub line: u32
+    pub side: u32
+    /// How far along the line the piece starts.
+    pub offset: f64
+    pub front: u32
+    /// The sector behind the piece, or -1.
+    pub back: i32
+}
+
+/// A convex corner of a sector: a run of segs.
+@derive(Copy)
+pub struct Subsector {
+    pub first: u32
+    pub count: u32
+    pub sector: u32
+}
+
+/// A BSP node: a cut through the map, and what lies on each side of it.
+@derive(Copy)
+pub struct Node {
+    pub x: f64
+    pub y: f64
+    pub dx: f64
+    pub dy: f64
+    /// The top, bottom, left and right of the right side, then the left side.
+    pub bbox: [f64; 8]
+    pub right: u32
+    pub left: u32
+}
+
+/// A map thing: something placed in the level. The angle is in degrees.
+@derive(Copy)
+pub struct Thing {
+    pub x: f64
+    pub y: f64
+    pub angle: f64
+    pub kind: u16
+    pub flags: u16
+}
+
+/// A loaded map.
+pub struct Level {
+    pub name: str
+    pub vertices: Vec<Vertex>
+    pub lines: Vec<Linedef>
+    pub sides: Vec<Sidedef>
+    pub sectors: Vec<Sector>
+    pub things: Vec<Thing>
+    pub sector_lines: Vec<Vec<u32>>
+    pub segs: Vec<Seg>
+    pub subsectors: Vec<Subsector>
+    pub nodes: Vec<Node>
+    /// The left, right, bottom and top of every sector.
+    pub sector_boxes: Vec<[f64; 4]>
+    /// The lines that do something when they are walked over.
+    pub walk_lines: Vec<u32>
+    /// The two faces of every switch texture.
+    pub switches: Vec<(u32, u32)>
+    pub texture_heights: Vec<f64>
+}
+
+/// The index of the next lump called `name` at or after `from`.
+fn find_after(w: Wad, from: u64, name: str) -> Option<u64> {
+    for i in from..w.lumps.len() {
+        if w.lumps[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Load the map whose lump sits at `map_index`.
+pub fn load_level(w: Wad, map_index: u64) -> Option<Level> {
+    let at: u64 = map_index + 1
+    let things_at = find_after(w, at, "THINGS")?
+    at = things_at + 1
+    let lines_at = find_after(w, at, "LINEDEFS")?
+    at = lines_at + 1
+    let sides_at = find_after(w, at, "SIDEDEFS")?
+    at = sides_at + 1
+    let verts_at = find_after(w, at, "VERTEXES")?
+    at = verts_at + 1
+    let segs_at = find_after(w, at, "SEGS")?
+    let subs_at = find_after(w, at, "SSECTORS")?
+    let nodes_at = find_after(w, at, "NODES")?
+    let sectors_at = find_after(w, at, "SECTORS")?
+
+    let things: Vec<Thing> = Vec.new()
+    {
+        let l = w.lumps[things_at]
+        let base: u64 = l.offset.to_u64()
+        let count: u64 = (l.size.to_u64()) / 10
+        for i in 0..count {
+            let o: u64 = base + i * 10
+            things.push(Thing {
+                x: i16le(w.data, o).to_f64()
+                y: i16le(w.data, o + 2).to_f64()
+                angle: i16le(w.data, o + 4).to_f64()
+                kind: u16le(w.data, o + 6)
+                flags: u16le(w.data, o + 8)
+            })
+        }
+    }
+
+    let lines: Vec<Linedef> = Vec.new()
+    {
+        let l = w.lumps[lines_at]
+        let base: u64 = l.offset.to_u64()
+        let count: u64 = (l.size.to_u64()) / 14
+        for i in 0..count {
+            let o: u64 = base + i * 14
+            lines.push(Linedef {
+                v1: u16le(w.data, o).to_u32()
+                v2: u16le(w.data, o + 2).to_u32()
+                flags: u16le(w.data, o + 4)
+                special: u16le(w.data, o + 6)
+                tag: u16le(w.data, o + 8)
+                front: i16le(w.data, o + 10).to_i32()
+                back: i16le(w.data, o + 12).to_i32()
+                front_sector: -1
+                back_sector: -1
+                min_x: 0.0
+                max_x: 0.0
+                min_y: 0.0
+                max_y: 0.0
+                seen: false
+            })
+        }
+    }
+
+    let sides: Vec<Sidedef> = Vec.new()
+    {
+        let l = w.lumps[sides_at]
+        let base: u64 = l.offset.to_u64()
+        let count: u64 = (l.size.to_u64()) / 30
+        for i in 0..count {
+            let o: u64 = base + i * 30
+            sides.push(Sidedef {
+                x_off: i16le(w.data, o).to_i32()
+                y_off: i16le(w.data, o + 2).to_i32()
+                upper: lump_name(w.data, o + 4)
+                lower: lump_name(w.data, o + 12)
+                middle: lump_name(w.data, o + 20)
+                sector: u16le(w.data, o + 28).to_u32()
+                upper_id: NO_ID
+                lower_id: NO_ID
+                middle_id: NO_ID
+            })
+        }
+    }
+
+    let vertices: Vec<Vertex> = Vec.new()
+    {
+        let l = w.lumps[verts_at]
+        let base: u64 = l.offset.to_u64()
+        let count: u64 = (l.size.to_u64()) / 4
+        for i in 0..count {
+            let o: u64 = base + i * 4
+            vertices.push(Vertex { x: i16le(w.data, o).to_f64(), y: i16le(w.data, o + 2).to_f64() })
+        }
+    }
+
+    let sectors: Vec<Sector> = Vec.new()
+    {
+        let l = w.lumps[sectors_at]
+        let base: u64 = l.offset.to_u64()
+        let count: u64 = (l.size.to_u64()) / 26
+        for i in 0..count {
+            let o: u64 = base + i * 26
+            sectors.push(Sector {
+                floor_h: i16le(w.data, o).to_f64()
+                ceil_h: i16le(w.data, o + 2).to_f64()
+                floor_tex: lump_name(w.data, o + 4)
+                ceil_tex: lump_name(w.data, o + 12)
+                light: i16le(w.data, o + 20).to_i32()
+                special: u16le(w.data, o + 22)
+                tag: u16le(w.data, o + 24)
+                floor_id: NO_ID
+                ceil_id: NO_ID
+            })
+        }
+    }
+
+    for i in 0..lines.len() {
+        let ld = lines[i]
+        let a = vertices[ld.v1.to_u64()]
+        let b = vertices[ld.v2.to_u64()]
+        lines[i].min_x = std.f64.min(a.x, b.x)
+        lines[i].max_x = std.f64.max(a.x, b.x)
+        lines[i].min_y = std.f64.min(a.y, b.y)
+        lines[i].max_y = std.f64.max(a.y, b.y)
+        if ld.front >= 0 { lines[i].front_sector = sides[ld.front.to_u64()].sector.to_i32() }
+        if ld.back >= 0 { lines[i].back_sector = sides[ld.back.to_u64()].sector.to_i32() }
+    }
+
+    let segs: Vec<Seg> = Vec.new()
+    {
+        let l = w.lumps[segs_at]
+        let base: u64 = l.offset.to_u64()
+        for i in 0..l.size.to_u64() / 12 {
+            let o: u64 = base + i * 12
+            let line = u16le(w.data, o + 6).to_u32()
+            let ld = lines[line.to_u64()]
+            let flipped = u16le(w.data, o + 8) != 0
+            let side = if flipped { ld.back } else { ld.front }
+            let front = if flipped { ld.back_sector } else { ld.front_sector }
+            let back = if flipped { ld.front_sector } else { ld.back_sector }
+            segs.push(Seg {
+                v1: u16le(w.data, o).to_u32()
+                v2: u16le(w.data, o + 2).to_u32()
+                line: line
+                side: side.to_u32()
+                offset: i16le(w.data, o + 10).to_f64()
+                front: front.to_u32()
+                back: back
+            })
+        }
+    }
+
+    let subsectors: Vec<Subsector> = Vec.new()
+    {
+        let l = w.lumps[subs_at]
+        let base: u64 = l.offset.to_u64()
+        for i in 0..l.size.to_u64() / 4 {
+            let first = u16le(w.data, base + i * 4 + 2).to_u32()
+            subsectors.push(Subsector {
+                first: first
+                count: u16le(w.data, base + i * 4).to_u32()
+                sector: segs[first.to_u64()].front
+            })
+        }
+    }
+
+    let nodes: Vec<Node> = Vec.new()
+    {
+        let l = w.lumps[nodes_at]
+        let base: u64 = l.offset.to_u64()
+        for i in 0..l.size.to_u64() / 28 {
+            let o: u64 = base + i * 28
+            let bbox: [f64; 8] = [0.0; 8]
+            for k in 0u64..8 { bbox[k] = i16le(w.data, o + 8 + k * 2).to_f64() }
+            nodes.push(Node {
+                x: i16le(w.data, o).to_f64()
+                y: i16le(w.data, o + 2).to_f64()
+                dx: i16le(w.data, o + 4).to_f64()
+                dy: i16le(w.data, o + 6).to_f64()
+                bbox: bbox
+                right: u16le(w.data, o + 24).to_u32()
+                left: u16le(w.data, o + 26).to_u32()
+            })
+        }
+    }
+
+    let sector_lines: Vec<Vec<u32>> = Vec.new()
+    for _ in 0..sectors.len() { sector_lines.push(Vec.new()) }
+    for i in 0..lines.len() {
+        let f = lines[i].front
+        if f >= 0 { sector_lines[sides[f.to_u32()].sector.to_u64()].push(i.to_u32()) }
+        let b = lines[i].back
+        if b >= 0 { sector_lines[sides[b.to_u32()].sector.to_u64()].push(i.to_u32()) }
+    }
+
+    let sector_boxes: Vec<[f64; 4]> = Vec.filled<[f64; 4]>(sectors.len(), [100000.0, -100000.0, 100000.0, -100000.0])
+    for i in 0..sectors.len() {
+        for li in sector_lines[i] {
+            let ld = lines[li.to_u64()]
+            sector_boxes[i][0] = std.f64.min(sector_boxes[i][0], ld.min_x)
+            sector_boxes[i][1] = std.f64.max(sector_boxes[i][1], ld.max_x)
+            sector_boxes[i][2] = std.f64.min(sector_boxes[i][2], ld.min_y)
+            sector_boxes[i][3] = std.f64.max(sector_boxes[i][3], ld.max_y)
+        }
+    }
+    let walk_lines: Vec<u32> = Vec.new()
+    for i in 0..lines.len() {
+        if line_rule(lines[i].special).by == BY_WALK { walk_lines.push(i.to_u32()) }
+    }
+
+    let name = w.lumps[map_index].name.clone()
+    .Some(Level {
+        name: name
+        vertices: vertices
+        lines: lines
+        sides: sides
+        sectors: sectors
+        things: things
+        sector_lines: sector_lines
+        segs: segs
+        subsectors: subsectors
+        nodes: nodes
+        sector_boxes: sector_boxes
+        walk_lines: walk_lines
+        switches: Vec.new()
+        texture_heights: Vec.new()
+    })
+}
+
+/// The id of a wall texture, where "-" means none.
+fn wall_id(a: Assets, name: str) -> u32 {
+    if name == "-" || name == "" { return NO_ID }
+    a.texture_ids.lookup(upper(name)) ?? NO_ID
+}
+
+/// Look up every texture and flat the map names, once, so drawing a wall
+/// does not have to.
+pub fn bind_level(mut l: Level, a: Assets) {
+    for t in a.textures { l.texture_heights.push(t.height.to_f64()) }
+    for name in a.texture_ids.keys_view() {
+        if !name.starts_with("SW1") { continue }
+        let other = "SW2"
+        other.push(name[3..name.len()])
+        match (a.texture_ids.lookup(name.clone()), a.texture_ids.lookup(other)) {
+            (.Some(off), .Some(on)) => l.switches.push((off, on))
+            _ => {}
+        }
+    }
+    for i in 0..l.sides.len() {
+        l.sides[i].upper_id = wall_id(a, l.sides[i].upper.clone())
+        l.sides[i].lower_id = wall_id(a, l.sides[i].lower.clone())
+        l.sides[i].middle_id = wall_id(a, l.sides[i].middle.clone())
+    }
+    for i in 0..l.sectors.len() {
+        l.sectors[i].floor_id = a.flat_ids.lookup(upper(l.sectors[i].floor_tex.clone())) ?? NO_ID
+        l.sectors[i].ceil_id = a.flat_ids.lookup(upper(l.sectors[i].ceil_tex.clone())) ?? NO_ID
+    }
+}
+
+/// Whether a point lies on the right, or front, side of a node's cut.
+pub fn on_right(n: Node, x: f64, y: f64) -> bool {
+    (y - n.y) * n.dx < (x - n.x) * n.dy
+}
+
+/// The sector under a point, found by walking down the BSP.
+///
+/// A point outside the map still lands in whichever sector is nearest in the
+/// tree: `sector_at` is the one to ask whether a point is inside.
+pub fn sector_under(l: Level, x: f64, y: f64) -> u32 {
+    if l.nodes.len() == 0 { return 0 }
+    let id: u32 = (l.nodes.len() - 1).to_u32()
+    while id & LEAF == 0 {
+        let n = l.nodes[id.to_u64()]
+        id = if on_right(n, x, y) { n.right } else { n.left }
+    }
+    l.subsectors[(id & (LEAF - 1)).to_u64()].sector
+}
+
+/// The distance from a point to a line.
+pub fn point_line_dist(l: Level, line: u32, px: f64, py: f64) -> f64 {
+    let ld = l.lines[line.to_u64()]
+    let a = l.vertices[ld.v1.to_u64()]
+    let b = l.vertices[ld.v2.to_u64()]
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let len2 = dx * dx + dy * dy
+    if len2 == 0.0 { return 0.0 }
+    let t = ((px - a.x) * dx + (py - a.y) * dy) / len2
+    let cx = if t < 0.0 { a.x } else if t > 1.0 { b.x } else { a.x + t * dx }
+    let cy = if t < 0.0 { a.y } else if t > 1.0 { b.y } else { a.y + t * dy }
+    let ddx = px - cx
+    let ddy = py - cy
+    std.f64.sqrt(ddx * ddx + ddy * ddy)
+}
+
+/// The signed area of the turn at `v1`, `v2`, `v3`.
+pub fn cross3(x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64) -> f64 {
+    (x2 - x1) * (y3 - y1) - (y2 - y1) * (x3 - x1)
+}
+
+/// Whether `(px, py)` lies on the front side of a line.
+///
+/// The front of a line is the side to the right when walking from its first
+/// vertex to its second, in the map's own coordinates.
+pub fn on_front(l: Level, line: u32, px: f64, py: f64) -> bool {
+    let ld = l.lines[line.to_u64()]
+    let a = l.vertices[ld.v1.to_u64()]
+    let b = l.vertices[ld.v2.to_u64()]
+    cross3(a.x, a.y, b.x, b.y, px, py) < 0.0
+}
+
+/// The sector that contains a point.
+pub fn sector_at(l: Level, px: f64, py: f64) -> Option<u32> {
+    for si in 0..l.sectors.len() {
+        let crossings: u32 = 0
+        for k in 0..l.sector_lines[si].len() {
+            let line = l.sector_lines[si][k]
+            let ld = l.lines[line.to_u64()]
+            let a = l.vertices[ld.v1.to_u64()]
+            let b = l.vertices[ld.v2.to_u64()]
+            if (a.y > py && b.y <= py) || (b.y > py && a.y <= py) {
+                let t = (py - a.y) / (b.y - a.y)
+                let x = a.x + t * (b.x - a.x)
+                if x > px { crossings += 1 }
+            }
+        }
+        if crossings % 2 == 1 { return .Some(si.to_u32()) }
+    }
+    .None
+}

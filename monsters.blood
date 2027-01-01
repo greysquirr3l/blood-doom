@@ -1,0 +1,258 @@
+namespace blood_doom
+
+/// The kinds of attack a monster makes.
+///
+/// A monster can have several kinds at once: the imp claws the player when it
+/// is close enough and throws a fireball when it is not.
+pub const ATTACK_NONE: u8 = 0
+pub const ATTACK_MELEE: u8 = 1
+pub const ATTACK_HITSCAN: u8 = 2
+pub const ATTACK_MISSILE: u8 = 4
+pub const ATTACK_SKULL: u8 = 8
+pub const ATTACK_FIRE: u8 = 16
+pub const ATTACK_SOUL: u8 = 32
+
+/// The things a monster does that no other monster does.
+pub const SPECIAL_NONE: u8 = 0
+pub const SPECIAL_ARCHVILE: u8 = 1
+pub const SPECIAL_PAIN_ELEMENTAL: u8 = 2
+pub const SPECIAL_LOST_SOUL: u8 = 3
+pub const SPECIAL_REVENANT: u8 = 4
+pub const SPECIAL_MANCUBUS: u8 = 5
+pub const SPECIAL_HELL_KNIGHT: u8 = 6
+pub const SPECIAL_BARON: u8 = 7
+pub const SPECIAL_SHADOW: u8 = 8
+
+/// The projectiles the monsters throw.
+pub const MISSILE_NONE: u8 = 0
+pub const MISSILE_FIREBALL: u8 = 1
+pub const MISSILE_CACODEMON: u8 = 2
+pub const MISSILE_BARON: u8 = 3
+pub const MISSILE_ROCKET: u8 = 4
+pub const MISSILE_MANCUBUS: u8 = 5
+pub const MISSILE_PLASMA: u8 = 6
+pub const MISSILE_ARACHNOTRON: u8 = 7
+pub const MISSILE_TRACER: u8 = 8
+pub const MISSILE_HELLFIRE: u8 = 9
+pub const MISSILE_BFG: u8 = 10
+
+/// Doom runs at 35 tics a second.
+pub const TICS_PER_SEC: f64 = 35.0
+
+/// How fast a monster moves, in map units a second.
+///
+/// Doom moves a monster `speed` map units at every step of its walk, and a
+/// step takes a few tics, so an imp with a speed of 8 does 93 units a second.
+pub fn monster_speed(kind: u16) -> f64 {
+    monster_info(kind).speed.to_f64() * TICS_PER_SEC / step_tics(kind)
+}
+
+/// A projectile.
+pub struct MissileInfo {
+    pub kind: u8
+    pub name: str
+    pub sprite: str
+    pub speed: f64
+    pub damage: i32
+    pub radius: f64
+    pub height: f64
+    pub homing: bool
+}
+
+/// The projectiles the monsters throw.
+///
+/// The damage is the base damage: Doom rolls ((random % 8) + 1) times it when
+/// a projectile lands, so a rocket does between 20 and 160 points.
+pub fn missile_info(kind: u8) -> MissileInfo {
+    if kind == MISSILE_FIREBALL {
+        return MissileInfo { kind: kind, name: "Fireball", sprite: "BAL1", speed: 10.0, damage: 3, radius: 6.0, height: 8.0, homing: false }
+    }
+    if kind == MISSILE_CACODEMON {
+        return MissileInfo { kind: kind, name: "Fireball", sprite: "BAL2", speed: 10.0, damage: 5, radius: 6.0, height: 8.0, homing: false }
+    }
+    if kind == MISSILE_BARON {
+        return MissileInfo { kind: kind, name: "Fireball", sprite: "BAL7", speed: 15.0, damage: 8, radius: 6.0, height: 8.0, homing: false }
+    }
+    if kind == MISSILE_ROCKET {
+        return MissileInfo { kind: kind, name: "Rocket", sprite: "MISL", speed: 20.0, damage: 20, radius: 11.0, height: 8.0, homing: false }
+    }
+    if kind == MISSILE_MANCUBUS {
+        return MissileInfo { kind: kind, name: "Rocket", sprite: "MANF", speed: 20.0, damage: 8, radius: 6.0, height: 8.0, homing: false }
+    }
+    if kind == MISSILE_PLASMA {
+        return MissileInfo { kind: kind, name: "Plasma", sprite: "PLSS", speed: 25.0, damage: 5, radius: 13.0, height: 8.0, homing: false }
+    }
+    if kind == MISSILE_ARACHNOTRON {
+        return MissileInfo { kind: kind, name: "Plasma", sprite: "APLS", speed: 25.0, damage: 5, radius: 13.0, height: 8.0, homing: false }
+    }
+    if kind == MISSILE_TRACER {
+        return MissileInfo { kind: kind, name: "Missile", sprite: "FATB", speed: 10.0, damage: 10, radius: 11.0, height: 8.0, homing: true }
+    }
+    if kind == MISSILE_BFG {
+        return MissileInfo { kind: kind, name: "BFG", sprite: "BFS1", speed: 25.0, damage: 100, radius: 13.0, height: 8.0, homing: false }
+    }
+    if kind == MISSILE_HELLFIRE {
+        return MissileInfo { kind: kind, name: "Hellfire", sprite: "FIRE", speed: 0.0, damage: 20, radius: 20.0, height: 16.0, homing: false }
+    }
+    MissileInfo { kind: MISSILE_NONE, name: "", sprite: "", speed: 0.0, damage: 0, radius: 0.0, height: 0.0, homing: false }
+}
+
+/// The statistics of a monster.
+///
+/// These are the numbers from id Software's Doom II tables in `info.c`, the
+/// same numbers the game itself uses.
+pub struct MonsterInfo {
+    pub kind: u16
+    pub name: str
+    pub sprite: str
+    pub health: i32
+    pub reaction_time: f64
+    pub pain_chance: i32
+    pub speed: i32
+    pub radius: f64
+    pub height: f64
+    pub mass: i32
+    pub attack: u8
+    pub melee_min: i32
+    pub melee_max: i32
+    pub shots: i32
+    pub missile: u8
+    pub missile_count: i32
+    pub attack_delay: f64
+    pub refire: i32
+    pub flying: bool
+    pub raisable: bool
+    pub special: u8
+}
+
+/// How far a monster's shots wander, in radians.
+///
+/// Doom throws the zombieman's shots eleven degrees either side of the target
+/// and the shotgun guy's twenty two.
+pub fn shot_spread(shots: i32) -> f64 {
+    if shots > 1 { return 0.3927 }
+    0.19635
+}
+
+/// The statistics of every monster in Doom II.
+pub fn monster_info(kind: u16) -> MonsterInfo {
+    if kind == 3001 {
+        return MonsterInfo { kind: kind, name: "Imp", sprite: "TROO", health: 60, reaction_time: 0.2286, pain_chance: 200, speed: 8, radius: 20.0, height: 56.0, mass: 100, attack: ATTACK_MELEE | ATTACK_MISSILE, melee_min: 3, melee_max: 24, shots: 0, missile: MISSILE_FIREBALL, missile_count: 1, attack_delay: 0.6286, refire: 0, flying: false, raisable: true, special: SPECIAL_NONE }
+    }
+    if kind == 3002 {
+        return MonsterInfo { kind: kind, name: "Demon", sprite: "SARG", health: 150, reaction_time: 0.2286, pain_chance: 180, speed: 10, radius: 30.0, height: 56.0, mass: 400, attack: ATTACK_MELEE, melee_min: 4, melee_max: 40, shots: 0, missile: MISSILE_NONE, missile_count: 0, attack_delay: 0.6857, refire: 0, flying: false, raisable: true, special: SPECIAL_NONE }
+    }
+    if kind == 3003 {
+        return MonsterInfo { kind: kind, name: "Baron of Hell", sprite: "BOSS", health: 1000, reaction_time: 0.2286, pain_chance: 50, speed: 8, radius: 24.0, height: 64.0, mass: 1000, attack: ATTACK_MELEE | ATTACK_MISSILE, melee_min: 10, melee_max: 80, shots: 0, missile: MISSILE_BARON, missile_count: 1, attack_delay: 0.6857, refire: 0, flying: false, raisable: true, special: SPECIAL_BARON }
+    }
+    if kind == 3004 {
+        return MonsterInfo { kind: kind, name: "Former Human", sprite: "POSS", health: 20, reaction_time: 0.2286, pain_chance: 200, speed: 8, radius: 20.0, height: 56.0, mass: 100, attack: ATTACK_HITSCAN, melee_min: 0, melee_max: 0, shots: 1, missile: MISSILE_NONE, missile_count: 0, attack_delay: 0.7429, refire: 0, flying: false, raisable: true, special: SPECIAL_NONE }
+    }
+    if kind == 3005 {
+        return MonsterInfo { kind: kind, name: "Cacodemon", sprite: "HEAD", health: 400, reaction_time: 0.2286, pain_chance: 128, speed: 8, radius: 31.0, height: 56.0, mass: 400, attack: ATTACK_MELEE | ATTACK_MISSILE, melee_min: 10, melee_max: 60, shots: 0, missile: MISSILE_CACODEMON, missile_count: 1, attack_delay: 0.4286, refire: 0, flying: true, raisable: true, special: SPECIAL_NONE }
+    }
+    if kind == 3006 {
+        return MonsterInfo { kind: kind, name: "Lost Soul", sprite: "SKUL", health: 100, reaction_time: 0.2286, pain_chance: 256, speed: 8, radius: 16.0, height: 56.0, mass: 50, attack: ATTACK_SKULL, melee_min: 3, melee_max: 24, shots: 0, missile: MISSILE_NONE, missile_count: 0, attack_delay: 0.0, refire: 0, flying: true, raisable: false, special: SPECIAL_LOST_SOUL }
+    }
+    if kind == 7 {
+        return MonsterInfo { kind: kind, name: "Spiderdemon", sprite: "SPID", health: 3000, reaction_time: 0.2286, pain_chance: 40, speed: 12, radius: 128.0, height: 100.0, mass: 1000, attack: ATTACK_HITSCAN, melee_min: 0, melee_max: 0, shots: 3, missile: MISSILE_NONE, missile_count: 0, attack_delay: 0.2571, refire: 10, flying: false, raisable: false, special: SPECIAL_NONE }
+    }
+    if kind == 9 {
+        return MonsterInfo { kind: kind, name: "Shotgun Guy", sprite: "SPOS", health: 30, reaction_time: 0.2286, pain_chance: 170, speed: 8, radius: 20.0, height: 56.0, mass: 100, attack: ATTACK_HITSCAN, melee_min: 0, melee_max: 0, shots: 3, missile: MISSILE_NONE, missile_count: 0, attack_delay: 0.8, refire: 0, flying: false, raisable: true, special: SPECIAL_NONE }
+    }
+    if kind == 16 {
+        return MonsterInfo { kind: kind, name: "Cyberdemon", sprite: "CYBR", health: 4000, reaction_time: 0.2286, pain_chance: 20, speed: 16, radius: 40.0, height: 110.0, mass: 1000, attack: ATTACK_MISSILE, melee_min: 0, melee_max: 0, shots: 0, missile: MISSILE_ROCKET, missile_count: 3, attack_delay: 1.8857, refire: 0, flying: false, raisable: false, special: SPECIAL_NONE }
+    }
+    if kind == 58 {
+        return MonsterInfo { kind: kind, name: "Spectre", sprite: "SARG", health: 150, reaction_time: 0.2286, pain_chance: 180, speed: 10, radius: 30.0, height: 56.0, mass: 400, attack: ATTACK_MELEE, melee_min: 4, melee_max: 40, shots: 0, missile: MISSILE_NONE, missile_count: 0, attack_delay: 0.6857, refire: 0, flying: false, raisable: true, special: SPECIAL_SHADOW }
+    }
+    if kind == 64 {
+        return MonsterInfo { kind: kind, name: "Arch-Vile", sprite: "VILE", health: 700, reaction_time: 0.2286, pain_chance: 10, speed: 15, radius: 20.0, height: 56.0, mass: 500, attack: ATTACK_FIRE, melee_min: 0, melee_max: 0, shots: 0, missile: MISSILE_HELLFIRE, missile_count: 1, attack_delay: 2.6286, refire: 0, flying: false, raisable: false, special: SPECIAL_ARCHVILE }
+    }
+    if kind == 65 {
+        return MonsterInfo { kind: kind, name: "Heavy Weapon Dude", sprite: "CPOS", health: 70, reaction_time: 0.2286, pain_chance: 170, speed: 8, radius: 20.0, height: 56.0, mass: 100, attack: ATTACK_HITSCAN, melee_min: 0, melee_max: 0, shots: 1, missile: MISSILE_NONE, missile_count: 0, attack_delay: 0.2571, refire: 40, flying: false, raisable: true, special: SPECIAL_NONE }
+    }
+    if kind == 66 {
+        return MonsterInfo { kind: kind, name: "Revenant", sprite: "SKEL", health: 300, reaction_time: 0.2286, pain_chance: 100, speed: 10, radius: 20.0, height: 56.0, mass: 500, attack: ATTACK_MELEE | ATTACK_MISSILE, melee_min: 6, melee_max: 60, shots: 0, missile: MISSILE_TRACER, missile_count: 1, attack_delay: 0.5143, refire: 0, flying: false, raisable: true, special: SPECIAL_REVENANT }
+    }
+    if kind == 67 {
+        return MonsterInfo { kind: kind, name: "Mancubus", sprite: "FATT", health: 600, reaction_time: 0.2286, pain_chance: 80, speed: 8, radius: 48.0, height: 64.0, mass: 1000, attack: ATTACK_MISSILE, melee_min: 0, melee_max: 0, shots: 0, missile: MISSILE_MANCUBUS, missile_count: 6, attack_delay: 2.2857, refire: 0, flying: false, raisable: true, special: SPECIAL_MANCUBUS }
+    }
+    if kind == 68 {
+        return MonsterInfo { kind: kind, name: "Arachnotron", sprite: "BSPI", health: 500, reaction_time: 0.2286, pain_chance: 128, speed: 12, radius: 64.0, height: 64.0, mass: 600, attack: ATTACK_MISSILE, melee_min: 0, melee_max: 0, shots: 0, missile: MISSILE_ARACHNOTRON, missile_count: 1, attack_delay: 0.2571, refire: 10, flying: false, raisable: true, special: SPECIAL_NONE }
+    }
+    if kind == 69 {
+        return MonsterInfo { kind: kind, name: "Hell Knight", sprite: "BOS2", health: 500, reaction_time: 0.2286, pain_chance: 50, speed: 8, radius: 24.0, height: 64.0, mass: 1000, attack: ATTACK_MELEE | ATTACK_MISSILE, melee_min: 10, melee_max: 80, shots: 0, missile: MISSILE_BARON, missile_count: 1, attack_delay: 0.6857, refire: 0, flying: false, raisable: true, special: SPECIAL_HELL_KNIGHT }
+    }
+    if kind == 71 {
+        return MonsterInfo { kind: kind, name: "Pain Elemental", sprite: "PAIN", health: 400, reaction_time: 0.2286, pain_chance: 128, speed: 8, radius: 31.0, height: 56.0, mass: 400, attack: ATTACK_SOUL, melee_min: 0, melee_max: 0, shots: 0, missile: MISSILE_NONE, missile_count: 0, attack_delay: 0.4286, refire: 0, flying: true, raisable: true, special: SPECIAL_PAIN_ELEMENTAL }
+    }
+    if kind == 84 {
+        return MonsterInfo { kind: kind, name: "Wolfenstein SS", sprite: "SSWV", health: 50, reaction_time: 0.2286, pain_chance: 170, speed: 8, radius: 20.0, height: 56.0, mass: 100, attack: ATTACK_HITSCAN, melee_min: 0, melee_max: 0, shots: 1, missile: MISSILE_NONE, missile_count: 0, attack_delay: 0.5, refire: 40, flying: false, raisable: true, special: SPECIAL_NONE }
+    }
+    if kind == 72 {
+        return MonsterInfo { kind: kind, name: "Commander Keen", sprite: "KEEN", health: 100, reaction_time: 0.0, pain_chance: 256, speed: 0, radius: 16.0, height: 72.0, mass: 10000, attack: ATTACK_NONE, melee_min: 0, melee_max: 0, shots: 0, missile: MISSILE_NONE, missile_count: 0, attack_delay: 0.0, refire: 0, flying: true, raisable: false, special: SPECIAL_NONE }
+    }
+    if kind == 88 {
+        return MonsterInfo { kind: kind, name: "Icon of Sin", sprite: "BBRN", health: 250, reaction_time: 0.0, pain_chance: 255, speed: 0, radius: 16.0, height: 16.0, mass: 10000, attack: ATTACK_NONE, melee_min: 0, melee_max: 0, shots: 0, missile: MISSILE_NONE, missile_count: 0, attack_delay: 0.0, refire: 0, flying: false, raisable: false, special: SPECIAL_NONE }
+    }
+    MonsterInfo { kind: kind, name: "", sprite: "", health: 0, reaction_time: 0.0, pain_chance: 0, speed: 0, radius: 0.0, height: 0.0, mass: 0, attack: ATTACK_NONE, melee_min: 0, melee_max: 0, shots: 0, missile: MISSILE_NONE, missile_count: 0, attack_delay: 0.0, refire: 0, flying: false, raisable: false, special: SPECIAL_NONE }
+}
+
+/// Whether a thing is one of the monsters.
+pub fn is_monster(kind: u16) -> bool {
+    if kind == 3001 || kind == 3002 || kind == 3003 || kind == 3004 { return true }
+    if kind == 3005 || kind == 3006 || kind == 7 || kind == 9 { return true }
+    if kind == 16 || kind == 58 || kind == 64 || kind == 65 { return true }
+    if kind == 66 || kind == 67 || kind == 68 || kind == 69 || kind == 71 { return true }
+    if kind == 84 || kind == 72 || kind == 88 { return true }
+    false
+}
+
+/// Whether a monster can be raised again by an arch-vile.
+pub fn can_be_raised(kind: u16) -> bool {
+    monster_info(kind).raisable
+}
+
+/// Whether two monsters are of the same kind, for infighting.
+pub fn same_species(a: u16, b: u16) -> bool {
+    a == b
+}
+
+/// Whether a monster will not fight one of its own kind.
+///
+/// Doom keeps the baron of hell and the hell knight apart, and no monster
+/// fights another of its own kind.
+pub fn will_not_infight(a: u16, b: u16) -> bool {
+    if a == b { return true }
+    if a == 3003 && b == 69 { return true }
+    if a == 69 && b == 3003 { return true }
+    false
+}
+
+/// Where a monster kind sits in the list of monsters.
+///
+/// The order is the order of `monster_info`: imp, demon, baron, former human,
+/// cacodemon, lost soul, spiderdemon, shotgun guy, cyberdemon, shadow,
+/// arch-vile, heavy weapon dude, revenant, mancubus, arachnotron, hell knight
+/// and pain elemental.
+pub fn monster_index(kind: u16) -> i64 {
+    if kind == 3001 { return 0 }
+    if kind == 3002 { return 1 }
+    if kind == 3003 { return 2 }
+    if kind == 3004 { return 3 }
+    if kind == 3005 { return 4 }
+    if kind == 3006 { return 5 }
+    if kind == 7 { return 6 }
+    if kind == 9 { return 7 }
+    if kind == 16 { return 8 }
+    if kind == 58 { return 9 }
+    if kind == 64 { return 10 }
+    if kind == 65 { return 11 }
+    if kind == 66 { return 12 }
+    if kind == 67 { return 13 }
+    if kind == 68 { return 14 }
+    if kind == 69 { return 15 }
+    if kind == 71 { return 16 }
+    -1
+}

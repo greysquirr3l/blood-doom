@@ -1,0 +1,6 @@
+Package {
+    name: "blood_doom"
+    version: "0.1.0"
+    entry: "blood_doom.main"
+    ffi: Ffi {}
+}

@@ -1,0 +1,321 @@
+namespace blood_doom
+
+// Music: reading a song, and playing it on the sound chip.
+//
+// A song is a list of notes in the MUS format, 140 ticks to a second. The
+// WAD's GENMIDI says how the chip should be set up for each instrument.
+
+/// How many voices the chip has. The OPL2 had 9, and the OPL3 after it 18.
+const FM_VOICES: u64 = 18
+/// The channel of a song that plays drums.
+const DRUMS: u8 = 15
+
+/// How the loudness of a note is spread over the chip's levels.
+const LOUDNESS: [u8; 128] = [
+    0, 1, 3, 5, 6, 8, 10, 11, 13, 14, 16, 17, 19, 20, 22, 23
+    25, 26, 27, 29, 30, 32, 33, 34, 36, 37, 39, 41, 43, 45, 47, 49
+    50, 52, 54, 55, 57, 59, 60, 61, 63, 64, 66, 67, 68, 69, 71, 72
+    73, 74, 75, 76, 77, 79, 80, 81, 82, 83, 84, 84, 85, 86, 87, 88
+    89, 90, 91, 92, 92, 93, 94, 95, 96, 96, 97, 98, 99, 99, 100, 101
+    101, 102, 103, 103, 104, 105, 105, 106, 107, 107, 108, 109, 109, 110, 110, 111
+    112, 112, 113, 113, 114, 114, 115, 115, 116, 117, 117, 118, 118, 119, 119, 120
+    120, 121, 121, 122, 122, 123, 123, 123, 124, 124, 125, 125, 126, 126, 127, 127
+]
+
+/// The song of each of the 32 maps.
+const MAP_SONGS: [str; 32] = [
+    "RUNNIN", "STALKS", "COUNTD", "BETWEE", "DOOM", "THE_DA", "SHAWN", "DDTBLU", "IN_CIT", "DEAD", "STLKS2"
+    "THEDA2", "DOOM2", "DDTBL2", "RUNNI2", "DEAD2", "STLKS3", "ROMERO", "SHAWN2", "MESSAG", "COUNT2", "DDTBL3"
+    "AMPIE", "THEDA3", "ADRIAN", "MESSG2", "ROMER2", "TENSE", "SHAWN3", "OPENIN", "EVIL", "ULTIMA"
+]
+
+/// The song of a map, by its name.
+pub fn map_song(map: str) -> str {
+    let n = map_number(map)
+    if n < 1 || n > 32 { MAP_SONGS[0].clone() } else { MAP_SONGS[n - 1].clone() }
+}
+
+/// An instrument: one voice, or two a little out of tune with each other.
+@derive(Copy)
+pub struct Instrument {
+    /// Whether it always plays the same note, as most drums do.
+    pub fixed: bool
+    pub double: bool
+    pub fine: i32
+    pub note: i32
+    pub one: Patchwork
+    pub two: Patchwork
+}
+
+/// Every song and instrument in the WAD.
+pub struct SongBook {
+    pub songs: Vec<Vec<u8>>
+    pub ids: Map<str, u64>
+    /// 128 instruments, and after them the drums of the keys from 35 to 81.
+    pub instruments: Vec<Instrument>
+}
+
+fn read_patchwork(d: [u8], at: u64) -> Patchwork {
+    Patchwork {
+        modulator: read_timbre(d, at), carrier: read_timbre(d, at + 7)
+        feedback: (d[at + 6] >> 1 & 7).to_u32(), additive: d[at + 6] & 1 != 0, offset: i16le(d, at + 14).to_i32()
+    }
+}
+
+/// A book with nothing in it.
+pub fn empty_book() -> SongBook { SongBook { songs: Vec.new(), ids: Map.new(), instruments: Vec.new() } }
+
+/// Read the songs and the instruments out of the WAD.
+pub fn build_songs(w: Wad) -> SongBook {
+    let b = empty_book()
+    for i in 0..w.lumps.len() {
+        let name = upper(w.lumps[i].name)
+        if w.lumps[i].size < 16 { continue }
+        let d = lump_bytes(w, i)
+        if name == "GENMIDI" && d.len() >= 8 + 175 * 36 {
+            b.instruments.clear()
+            for k in 0u64..175 {
+                let at = 8 + k * 36
+                let flags = u16le(d, at)
+                b.instruments.push(Instrument {
+                    fixed: flags & 1 != 0, double: flags & 4 != 0, fine: d[at + 2].to_i32(), note: d[at + 3].to_i32()
+                    one: read_patchwork(d, at + 4), two: read_patchwork(d, at + 20)
+                })
+            }
+        }
+        // MUS and an end of file mark
+        if name.len() < 3 || name[0..2] != "D_" || d[0] != 77 || d[1] != 85 || d[2] != 83 || d[3] != 26 { continue }
+        b.ids.insert(name[2..name.len()].clone(), b.songs.len())
+        b.songs.push(d.to_vec())
+    }
+    b
+}
+
+/// One of the sixteen parts of a song.
+@derive(Copy)
+pub struct Part {
+    pub instrument: u64
+    pub volume: u8
+    /// From -64, two semitones down, to 63.
+    pub bend: i32
+    pub pan: u8
+    /// How loud its last note was, which is how loud the next one is too
+    /// unless it says otherwise.
+    pub loud: u8
+}
+
+/// A song being played.
+pub struct Music {
+    pub book: SongBook
+    pub chip: Fm
+    pub parts: [Part; 16]
+    /// The name of the song, and where it is in the book.
+    pub name: str
+    song: u64
+    pub playing: bool
+    /// Whether it is paused.
+    pub held: bool
+    pub volume: f64
+    pub off: bool
+    at: u64
+    /// How many of the chip's samples there are until the next event.
+    wait: f64
+    pub loops: u64
+    /// The chip's samples on either side of the speakers' next one.
+    step: f64
+    last: (f64, f64)
+    next: (f64, f64)
+}
+
+fn fresh_part() -> Part { Part { instrument: 0, volume: 100, bend: 0, pan: 64, loud: 127 } }
+
+/// A player with nothing to play.
+pub fn new_music(move book: SongBook, volume: f64) -> Music {
+    Music {
+        book: book, chip: new_fm(FM_VOICES), parts: [fresh_part(); 16], name: "", song: 0, playing: false, held: false
+        volume: volume, off: false, at: 0, wait: 0.0, loops: 0, step: 0.0, last: (0.0, 0.0), next: (0.0, 0.0)
+    }
+}
+
+/// Play a song over and over. If it is playing already it goes on.
+pub fn play_song(mut m: Music, name: str) {
+    if m.name == name { return }
+    m.name = name.clone()
+    m.playing = false
+    for i in 0..m.chip.voices.len() { key_off(mut m.chip.voices[i]) }
+    if m.book.instruments.len() < 175 { return }
+    let .Some(id) = m.book.ids.lookup(name) else { return }
+    m.song = id
+    m.playing = true
+    m.loops = 0
+    rewind_song(mut m)
+}
+
+/// Go back to the start of the song.
+fn rewind_song(mut m: Music) {
+    m.at = u16le(m.book.songs[m.song], 6).to_u64()
+    m.wait = 0.0
+    m.parts = [fresh_part(); 16]
+}
+
+/// Set a voice's pitch and levels from its note and its part.
+fn shape_voice(mut m: Music, i: u64) {
+    let part = m.parts[m.chip.voices[i].channel.to_u64()]
+    let ins = m.book.instruments[m.chip.voices[i].instrument]
+    let extra = m.chip.voices[i].extra
+    let p = if extra { ins.two } else { ins.one }
+    let note = if ins.fixed { ins.note } else { m.chip.voices[i].note + p.offset }
+    while note < 0 { note += 12 }
+    while note > 95 { note -= 12 }
+    // 32 steps to a semitone
+    let at = note * 32 + part.bend + (if extra { ins.fine / 2 - 64 } else { 0 })
+    tune(mut m.chip.voices[i], 16.33 * std.f64.pow(2.0, at.to_f64() / 384.0))
+    let full = LOUDNESS[m.chip.voices[i].loud.to_u64()].to_i32() * 2 * (LOUDNESS[part.volume.to_u64()].to_i32() + 1) >> 9
+    let level = 63 - full
+    // heard by itself, the modulator has to follow the volume too
+    let first = if p.additive && p.modulator.level != 63 { std.num.max(p.modulator.level, level) } else { p.modulator.level }
+    set_levels(mut m.chip.voices[i], first, level)
+    // not all the way to a side, which is tiring on headphones
+    let side = (part.pan.to_f64() - 64.0) / 128.0
+    m.chip.voices[i].left = std.f64.min(1.0 - side, 1.0)
+    m.chip.voices[i].right = std.f64.min(1.0 + side, 1.0)
+}
+
+/// A voice for a new note: the quietest that is not held, or else one that
+/// will be missed the least.
+fn spare_voice(m: Music) -> u64 {
+    let best: u64 = 0
+    let score: i64 = -1
+    for i in 0..m.chip.voices.len() {
+        let v = m.chip.voices[i].second.env.to_i64()
+        if !m.chip.voices[i].on { v += 100000 }
+        else {
+            if m.chip.voices[i].extra { v += 50000 }
+            v += m.chip.voices[i].channel.to_i64() * 1000
+        }
+        if v > score { score = v; best = i }
+    }
+    best
+}
+
+/// Play a note.
+fn note_on(mut m: Music, channel: u8, key: u8, loud: u8) {
+    let drum = channel == DRUMS
+    if drum && (key < 35 || key > 81) { return }
+    let id = if drum { 128 + (key - 35).to_u64() } else { m.parts[channel.to_u64()].instrument }
+    let ins = m.book.instruments[id]
+    for extra in [false, true] {
+        if extra && !ins.double { break }
+        let i = spare_voice(m)
+        let p = if extra { ins.two } else { ins.one }
+        m.chip.voices[i].first.t = p.modulator
+        m.chip.voices[i].second.t = p.carrier
+        m.chip.voices[i].feedback = p.feedback
+        m.chip.voices[i].additive = p.additive
+        m.chip.voices[i].channel = channel
+        m.chip.voices[i].key = key
+        m.chip.voices[i].note = if drum { 60 } else { key.to_i32() }
+        m.chip.voices[i].loud = loud
+        m.chip.voices[i].instrument = id
+        m.chip.voices[i].extra = extra
+        shape_voice(mut m, i)
+        key_on(mut m.chip.voices[i])
+    }
+}
+
+/// Let go of a key of a part, or of all of them.
+fn note_off(mut m: Music, channel: u8, key: u8, all: bool) {
+    for i in 0..m.chip.voices.len() {
+        if m.chip.voices[i].on && m.chip.voices[i].channel == channel && (all || m.chip.voices[i].key == key) { key_off(mut m.chip.voices[i]) }
+    }
+}
+
+/// Give the notes a part is holding its new volume, bend or place.
+fn reshape_part(mut m: Music, channel: u8) {
+    for i in 0..m.chip.voices.len() {
+        if m.chip.voices[i].on && m.chip.voices[i].channel == channel { shape_voice(mut m, i) }
+    }
+}
+
+/// The next byte of the song. Past its end there are only ends.
+fn song_byte(mut m: Music) -> u8 {
+    let at = m.at
+    m.at += 1
+    if at < m.book.songs[m.song].len() { m.book.songs[m.song][at] } else { 0x60 }
+}
+
+/// Play the song's events up to the next pause.
+fn next_events(mut m: Music) {
+    let rewound = false
+    loop {
+        let e = song_byte(mut m)
+        let channel = e & 15
+        let c = channel.to_u64()
+        match e >> 4 & 7 {
+            0 => { let key = song_byte(mut m) & 127; note_off(mut m, channel, key, false) }
+            1 => {
+                let key = song_byte(mut m)
+                if key & 128 != 0 { m.parts[c].loud = song_byte(mut m) & 127 }
+                let loud = m.parts[c].loud
+                if loud == 0 { note_off(mut m, channel, key & 127, false) } else { note_on(mut m, channel, key & 127, loud) }
+            }
+            2 => { m.parts[c].bend = song_byte(mut m).to_i32() / 2 - 64; reshape_part(mut m, channel) }
+            3 => {
+                match song_byte(mut m) {
+                    10 | 11 => note_off(mut m, channel, 0, true)
+                    14 => { m.parts[c].bend = 0; m.parts[c].volume = 100; reshape_part(mut m, channel) }
+                    _ => {}
+                }
+            }
+            4 => {
+                let what = song_byte(mut m)
+                let to = std.num.min(song_byte(mut m), 127)
+                match what {
+                    0 => m.parts[c].instrument = to.to_u64()
+                    3 => { m.parts[c].volume = to; reshape_part(mut m, channel) }
+                    4 => { m.parts[c].pan = to; reshape_part(mut m, channel) }
+                    _ => {}
+                }
+            }
+            6 => {
+                // a song with no pauses in it would go round for ever
+                if rewound { m.playing = false; return }
+                for k in 0u8..16 { note_off(mut m, k, 0, true) }
+                rewind_song(mut m)
+                m.loops += 1
+                rewound = true
+                continue
+            }
+            7 => { let _ = song_byte(mut m) }
+            _ => {}
+        }
+        if e & 128 == 0 { continue }
+        let ticks: u64 = 0
+        loop {
+            let b = song_byte(mut m)
+            ticks = (ticks * 128 + (b & 127).to_u64()) % 0x10000000
+            if b & 128 == 0 { break }
+        }
+        if ticks == 0 { continue }
+        m.wait += ticks.to_f64() * FM_RATE / 140.0
+        return
+    }
+}
+
+/// The music's next sample for the speakers, on the left and the right.
+pub fn music_sample(mut m: Music) -> (f64, f64) {
+    if m.held || m.off || m.volume <= 0.0 { return (0.0, 0.0) }
+    m.step += FM_RATE / SOUND_RATE.to_f64()
+    while m.step >= 1.0 {
+        m.step -= 1.0
+        if m.playing {
+            if m.wait <= 0.0 { next_events(mut m) }
+            m.wait -= 1.0
+        }
+        m.last = m.next
+        m.next = fm_sample(mut m.chip)
+    }
+    let (al, ar) = m.last
+    let (bl, br) = m.next
+    ((al + (bl - al) * m.step) * m.volume, (ar + (br - ar) * m.step) * m.volume)
+}

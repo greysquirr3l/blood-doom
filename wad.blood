@@ -1,0 +1,159 @@
+namespace blood_doom
+
+/// One entry of a WAD directory: a named blob inside the file.
+pub struct Lump {
+    pub name: str
+    pub offset: u32
+    pub size: u32
+}
+
+/// A WAD file held in memory: the raw bytes plus the parsed directory.
+pub struct Wad {
+    pub lumps: Vec<Lump>
+    pub data: Vec<u8>
+}
+
+/// A name in upper case.
+///
+/// Doom does not care about the case of a texture name, and the WADs are
+/// not always careful about it either.
+pub fn upper(name: str) -> str {
+    let out = ""
+    let i = 0
+    while i < name.len() {
+        let c = name.byte(i)
+        if c >= 97 && c <= 122 { out.push_byte(c - 32) } else { out.push_byte(c) }
+        i += 1
+    }
+    out
+}
+
+/// A little-endian u16 at `at`.
+pub fn u16le(d: [u8], at: u64) -> u16 {
+    let lo: u16 = d[at].to_u16()
+    let hi: u16 = d[at + 1].to_u16()
+    lo | (hi << 8)
+}
+
+/// A little-endian i16 at `at`.
+pub fn i16le(d: [u8], at: u64) -> i16 {
+    let v: u16 = u16le(d, at)
+    v.to_i16()
+}
+
+/// A little-endian u32 at `at`.
+pub fn u32le(d: [u8], at: u64) -> u32 {
+    let lo: u32 = u16le(d, at).to_u32()
+    let hi: u32 = u16le(d, at + 2).to_u32()
+    lo | (hi << 16)
+}
+
+/// An eight byte, NUL padded lump name as text.
+pub fn lump_name(d: [u8], at: u64) -> str {
+    let n: u64 = 0
+    while n < 8 && d[at + n] != 0 { n += 1 }
+    std.text.from_utf8_lossy(d[at..at + n])
+}
+
+/// Parse a WAD image into its directory.
+pub fn parse_wad(move data: Vec<u8>) -> Wad {
+    let count: u64 = u32le(data, 4).to_u64()
+    let dir: u64 = u32le(data, 8).to_u64()
+    let lumps: Vec<Lump> = Vec.with_capacity<Lump>(count)
+    for i in 0..count {
+        let at: u64 = dir + i * 16
+        lumps.push(Lump {
+            name: lump_name(data, at + 8)
+            offset: u32le(data, at)
+            size: u32le(data, at + 4)
+        })
+    }
+    Wad { lumps: lumps, data: data }
+}
+
+/// Whether a lump name is the name of a map, such as MAP07.
+fn is_map_name(n: str) -> bool {
+    n.len() == 5 && n[0..3] == "MAP" && n.byte(3) >= 48 && n.byte(3) <= 57 && n.byte(4) >= 48 && n.byte(4) <= 57
+}
+
+/// Lay an add-on WAD over the game's own, and say if it was one.
+///
+/// A lump takes the place of the game's lump with the same name. The lumps of
+/// a map all have the same names as those of any other map, so they go with
+/// the map's name before them. What the game does not have goes at the end.
+pub fn add_wad(mut w: Wad, data: Vec<u8>) -> bool {
+    if data.len() < 12 || data[1] != 87 || data[2] != 65 || data[3] != 68 { return false }
+    let dir = u32le(data, 8).to_u64()
+    if dir + u32le(data, 4).to_u64() * 16 > data.len() { return false }
+    let shift = w.data.len().to_u32()
+    let extra: Vec<Lump> = Vec.new()
+    for i in 0..u32le(data, 4).to_u64() {
+        let at = dir + i * 16
+        let offset = u32le(data, at)
+        let size = u32le(data, at + 4)
+        if size > 0 && offset.to_u64() + size.to_u64() > data.len() { return false }
+        extra.push(Lump { name: upper(lump_name(data, at + 8)), offset: if size > 0 { offset + shift } else { 0 }, size: size })
+    }
+    for b in data { w.data.push(b) }
+    let i: u64 = 0
+    while i < extra.len() {
+        // a map is its name and the ten lumps after it
+        let many: u64 = if is_map_name(extra[i].name) { std.num.min(11, extra.len() - i) } else { 1 }
+        let at = find_lump(w, extra[i].name) ?? w.lumps.len()
+        for k in 0..many {
+            let l = Lump { name: extra[i + k].name.clone(), offset: extra[i + k].offset, size: extra[i + k].size }
+            if at + k < w.lumps.len() { w.lumps[at + k] = l } else { w.lumps.push(l) }
+        }
+        i += many
+    }
+    true
+}
+
+/// The index of the lump called `name`, if the WAD has one.
+pub fn find_lump(w: Wad, name: str) -> Option<u64> {
+    for i in 0..w.lumps.len() {
+        if w.lumps[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// The index of the first lump after `name`, if the WAD has one.
+pub fn find_lump_after(w: Wad, name: str) -> Option<u64> {
+    for i in 0..w.lumps.len() {
+        if w.lumps[i].name == name { return .Some(i + 1) }
+    }
+    .None
+}
+
+/// The bytes of the lump at `index`.
+pub fn lump_bytes(w: Wad, index: u64) -> [u8] {
+    let l = w.lumps[index]
+    let start: u64 = l.offset.to_u64()
+    w.data[start..start + l.size.to_u64()]
+}
+
+/// The lump names of a WAD, in file order.
+pub fn lump_names(w: Wad) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(w.lumps.len())
+    for i in 0..w.lumps.len() {
+        out.push(w.lumps[i].name.clone())
+    }
+    out
+}
+
+/// The map lumps of a WAD, as (lump index, map name) pairs in file order.
+pub fn map_lumps(w: Wad) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = Vec.new()
+    for i in 0..w.lumps.len() {
+        let n = w.lumps[i].name.clone()
+        if n.len() >= 4 && n[0..3] == "MAP" {
+            let digits = n[3..n.len()]
+            let ok = true
+            for c in digits.chars() {
+                if c < '0' || c > '9' { ok = false }
+            }
+            if ok { out.push((i, n)) }
+        }
+    }
+    out
+}

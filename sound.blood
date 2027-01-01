@@ -1,0 +1,446 @@
+namespace blood_doom
+
+// Sound: what makes a noise, the WAD's sounds, and mixing them together.
+//
+// The game only notes down the noises of each tic. The mixer plays them from
+// where they happened, and another program, such as PipeWire's, takes the
+// result to the speakers.
+
+/// What a noise comes from, when that is neither an actor nor the player.
+/// A new noise from the same place cuts off the old one, except from nowhere.
+pub const FROM_NOWHERE: i64 = -1
+const FROM_SECTOR: i64 = -1000
+
+/// How a mover sounds.
+pub const MOVES_LIKE_DOOR: u8 = 1
+pub const MOVES_LIKE_FAST_DOOR: u8 = 2
+pub const MOVES_LIKE_LIFT: u8 = 3
+pub const MOVES_LIKE_FLOOR: u8 = 4
+
+/// Something that made a noise this tic.
+pub struct Noise {
+    /// The name of the sound in the WAD, without its DS.
+    pub name: str
+    /// The actor it came from, TARGET_PLAYER, or one of the places above.
+    pub from: i64
+    pub x: f64
+    pub y: f64
+    /// Whether it is as loud everywhere.
+    pub everywhere: bool
+}
+
+/// Note a noise down. Nothing makes this many in a tic that anyone could hear.
+fn add_noise(mut g: Game, name: str, from: i64, x: f64, y: f64, everywhere: bool) {
+    if name == "" || g.noises.len() >= 64 { return }
+    g.noises.push(Noise { name: name.clone(), from: from, x: x, y: y, everywhere: everywhere })
+}
+
+/// A noise an actor makes.
+pub fn actor_noise(mut g: Game, index: u64, name: str) {
+    let (x, y) = (g.actors[index].x, g.actors[index].y)
+    add_noise(mut g, name, index.to_i64(), x, y, false)
+}
+
+/// A noise the player makes.
+pub fn player_noise(mut g: Game, name: str) { add_noise(mut g, name, TARGET_PLAYER, 0.0, 0.0, true) }
+
+/// A noise at a place.
+pub fn noise_at(mut g: Game, name: str, x: f64, y: f64) { add_noise(mut g, name, FROM_NOWHERE, x, y, false) }
+
+/// A noise that is as loud everywhere.
+pub fn loud_noise(mut g: Game, name: str) { add_noise(mut g, name, FROM_NOWHERE, 0.0, 0.0, true) }
+
+/// A noise from the middle of a sector.
+pub fn sector_noise(mut g: Game, sector: u32, name: str) {
+    let b: [f64; 4] = g.level.sector_boxes[sector.to_u64()]
+    add_noise(mut g, name, FROM_SECTOR - sector.to_i64(), (b[0] + b[1]) / 2.0, (b[2] + b[3]) / 2.0, false)
+}
+
+/// A random number for choosing sounds. It has its own generator, so that
+/// what is heard never changes what happens.
+fn sound_dice(mut g: Game, limit: u64) -> u64 {
+    g.sound_rng = (g.sound_rng * 1103515245 + 12345) % 2147483648
+    (g.sound_rng >> 12) % limit
+}
+
+/// The noises of a monster.
+pub struct Voice {
+    pub sight: str
+    pub pain: str
+    pub death: str
+    /// What it mutters while it hunts.
+    pub active: str
+}
+
+/// The voice of a monster. A name that ends in # has a few sounds to it.
+pub fn voice_of(kind: u16) -> Voice {
+    let (sight, pain, death, active): (str, str, str, str) = match kind {
+        3004 | 9 | 65 => ("POSIT#", "POPAIN", "PODTH#", "POSACT")
+        84 => ("SSSIT", "POPAIN", "SSDTH", "POSACT")
+        3001 => ("BGSIT#", "POPAIN", "BGDTH#", "BGACT")
+        3002 | 58 => ("SGTSIT", "DMPAIN", "SGTDTH", "DMACT")
+        3005 => ("CACSIT", "DMPAIN", "CACDTH", "DMACT")
+        3003 => ("BRSSIT", "DMPAIN", "BRSDTH", "DMACT")
+        69 => ("KNTSIT", "DMPAIN", "KNTDTH", "DMACT")
+        16 => ("CYBSIT", "DMPAIN", "CYBDTH", "DMACT")
+        7 => ("SPISIT", "DMPAIN", "SPIDTH", "DMACT")
+        3006 => ("", "DMPAIN", "FIRXPL", "DMACT")
+        66 => ("SKESIT", "POPAIN", "SKEDTH", "SKEACT")
+        67 => ("MANSIT", "MNPAIN", "MANDTH", "POSACT")
+        64 => ("VILSIT", "VIPAIN", "VILDTH", "VILACT")
+        68 => ("BSPSIT", "DMPAIN", "BSPDTH", "BSPACT")
+        71 => ("PESIT", "PEPAIN", "PEDTH", "DMACT")
+        72 => ("", "KEENPN", "KEENDT", "")
+        88 => ("", "BOSPN", "BOSDTH", "")
+        _ => ("", "", "", "")
+    }
+    Voice { sight: sight.clone(), pain: pain.clone(), death: death.clone(), active: active.clone() }
+}
+
+/// Let a monster use its voice. The biggest ones are heard everywhere.
+fn speak(mut g: Game, index: u64, name: str) {
+    let kind = g.actors[index].kind
+    let said = name.clone()
+    if name.ends_with("#") {
+        let many: u64 = if kind == 3001 { 2 } else { 3 }
+        said = "${name[0..name.len() - 1]}${sound_dice(mut g, many) + 1}"
+    }
+    if kind == 88 || ((kind == 16 || kind == 7) && !(name == "DMPAIN" || name == "DMACT")) { loud_noise(mut g, said); return }
+    actor_noise(mut g, index, said)
+}
+
+/// A monster has found someone to fight.
+pub fn sight_noise(mut g: Game, index: u64) { speak(mut g, index, voice_of(g.actors[index].kind).sight) }
+
+/// A monster is hurt.
+pub fn pain_noise(mut g: Game, index: u64) { speak(mut g, index, voice_of(g.actors[index].kind).pain) }
+
+/// A monster dies. One blown to bits has nothing left to scream with.
+pub fn death_noise(mut g: Game, index: u64, gibbed: bool) {
+    if gibbed { actor_noise(mut g, index, "SLOP"); return }
+    speak(mut g, index, voice_of(g.actors[index].kind).death)
+}
+
+/// The steps and the muttering of a monster on the hunt, each tic.
+pub fn walk_noise(mut g: Game, index: u64) {
+    let kind = g.actors[index].kind
+    let step: str = match kind {
+        16 => if g.tic % 24 == 0 { "HOOF" } else if g.tic % 24 == 18 { "METAL" } else { "" }
+        7 => if g.tic % 12 == 0 { "METAL" } else { "" }
+        68 => if g.tic % 18 == 0 { "BSPWLK" } else { "" }
+        _ => ""
+    }
+    if step != "" { actor_noise(mut g, index, step); return }
+    // three chances in 256, each time it takes a step
+    if sound_dice(mut g, (85.0 * step_tics(kind)).to_u64()) == 0 { speak(mut g, index, voice_of(kind).active) }
+}
+
+/// The sound of a monster starting an attack.
+pub fn windup_noise(mut g: Game, index: u64, claw: bool) {
+    let name: str = match g.actors[index].kind {
+        3002 | 58 => "SGTATK"
+        66 => if claw { "SKESWG" } else { "" }
+        67 => "MANATK"
+        64 => "VILATK"
+        _ => ""
+    }
+    actor_noise(mut g, index, name)
+}
+
+/// The sound of a missile being thrown.
+pub fn throw_noise(kind: u8) -> str {
+    match kind {
+        MISSILE_FIREBALL | MISSILE_CACODEMON | MISSILE_BARON | MISSILE_MANCUBUS => "FIRSHT"
+        MISSILE_ROCKET => "RLAUNC"
+        MISSILE_PLASMA | MISSILE_ARACHNOTRON => "PLASMA"
+        MISSILE_TRACER => "SKEATK"
+        MISSILE_HELLFIRE => "FLAMST"
+        _ => ""
+    }
+}
+
+/// The sound of a missile hitting something.
+pub fn burst_noise(kind: u8) -> str {
+    match kind {
+        MISSILE_ROCKET | MISSILE_TRACER => "BAREXP"
+        MISSILE_BFG => "RXPLOD"
+        _ => "FIRXPL"
+    }
+}
+
+/// The sound of a floor, a door or a lift setting off.
+pub fn mover_starts(mut g: Game, index: u64) {
+    let m = g.movers[index]
+    let s = g.level.sectors[m.sector.to_u64()]
+    let opens = m.target > s.ceil_h
+    let name: str = match m.noise {
+        MOVES_LIKE_DOOR => if opens { "DOROPN" } else { "DORCLS" }
+        MOVES_LIKE_FAST_DOOR => if opens { "BDOPN" } else { "BDCLS" }
+        MOVES_LIKE_LIFT => "PSTART"
+        _ => ""
+    }
+    sector_noise(mut g, m.sector, name)
+}
+
+/// The sound of a mover coming to where it was going.
+pub fn mover_arrives(mut g: Game, m: Mover) {
+    if m.noise == MOVES_LIKE_LIFT || (m.noise == MOVES_LIKE_FLOOR && !m.ceiling) { sector_noise(mut g, m.sector, "PSTOP") }
+}
+
+/// How many samples a second the speakers get, and on how many sides.
+pub const SOUND_RATE: u64 = 44100
+/// How many sounds are heard at once.
+const CHANNELS: u64 = 16
+/// How loud the music is beside the sounds.
+pub const MUSIC_GAIN: f64 = 1.8
+/// Nearer than this a sound is at its loudest, and beyond the other, silent.
+const SOUND_NEAR: f64 = 200.0
+const SOUND_FAR: f64 = 1200.0
+
+/// A sound from the WAD.
+pub struct Sample {
+    /// Its samples, around 0.
+    pub data: Vec<i16>
+    pub rate: f64
+}
+
+/// Every sound there is.
+pub struct SoundBank {
+    pub samples: Vec<Sample>
+    pub ids: Map<str, u64>
+}
+
+/// Read the sounds out of the WAD.
+pub fn build_sounds(w: Wad) -> SoundBank {
+    let bank = SoundBank { samples: Vec.new(), ids: Map.new() }
+    for i in 0..w.lumps.len() {
+        let name = upper(w.lumps[i].name)
+        if name.len() < 3 || name[0..2] != "DS" || w.lumps[i].size < 8 { continue }
+        let d = lump_bytes(w, i)
+        // 3 is a sampled sound; then come its rate and its length
+        if u16le(d, 0) != 3 { continue }
+        let end = std.num.min(8 + u32le(d, 4).to_u64(), d.len())
+        // Doom pads each end with 16 samples, which it does not play
+        if end <= 8 + 32 { continue }
+        let data: Vec<i16> = Vec.with_capacity<i16>(end - 40)
+        for k in 24..end - 16 { data.push(d[k].to_i16() - 128) }
+        bank.ids.insert(name[2..name.len()].clone(), bank.samples.len())
+        bank.samples.push(Sample { data: data, rate: u16le(d, 2).to_f64() })
+    }
+    bank
+}
+
+/// A sound being played.
+@derive(Copy)
+struct Voicing {
+    sample: u64
+    at: f64
+    step: f64
+    from: i64
+    x: f64
+    y: f64
+    everywhere: bool
+    /// How loud it is on each side, and how loud it is on its way to being.
+    left: f64
+    right: f64
+    want_left: f64
+    want_right: f64
+}
+
+/// What is being heard.
+pub struct Mixer {
+    pub bank: SoundBank
+    pub playing: Vec<Voicing>
+    /// From 0 to 2.
+    pub volume: f64
+    pub muted: bool
+    pub music: Music
+}
+
+/// A mixer with nothing playing.
+pub fn new_mixer(move bank: SoundBank, volume: f64) -> Mixer {
+    Mixer { bank: bank, playing: Vec.new(), volume: volume, muted: false, music: new_music(empty_book(), 0.0) }
+}
+
+/// How loud a sound at a place is for someone, on the left and on the right.
+pub fn loudness(x: f64, y: f64, ear_x: f64, ear_y: f64, facing: f64) -> (f64, f64) {
+    let dx = x - ear_x
+    let dy = y - ear_y
+    let dist = std.f64.hypot(dx, dy)
+    if dist >= SOUND_FAR { return (0.0, 0.0) }
+    let loud = std.f64.min((SOUND_FAR - dist) / (SOUND_FAR - SOUND_NEAR), 1.0)
+    // 0 is all the way to the left, and 1 to the right
+    let side = 0.5 - 0.375 * std.f64.sin(std.f64.atan2(dy, dx) - facing) * std.f64.min(dist / 32.0, 1.0)
+    (loud * (1.0 - side * side), loud * (1.0 - (1.0 - side) * (1.0 - side)))
+}
+
+/// Take out the sound at a place; the last one moves there.
+fn drop_at(mut playing: Vec<Voicing>, at: u64) {
+    playing[at] = playing[playing.len() - 1]
+    playing.truncate(playing.len() - 1)
+}
+
+/// Start a sound.
+fn start_sound(mut m: Mixer, n: Noise, left: f64, right: f64) {
+    let .Some(id) = m.bank.ids.lookup(n.name) else { return }
+    if n.from != FROM_NOWHERE { m.playing.retain { v => v.from != n.from } }
+    if left + right <= 0.0 { return }
+    if m.playing.len() >= CHANNELS {
+        // the quietest makes room, if it is quieter than this
+        let low: u64 = 0
+        for i in 0..m.playing.len() {
+            if m.playing[i].want_left + m.playing[i].want_right < m.playing[low].want_left + m.playing[low].want_right { low = i }
+        }
+        if m.playing[low].want_left + m.playing[low].want_right > left + right { return }
+        drop_at(mut m.playing, low)
+    }
+    m.playing.push(Voicing {
+        sample: id, at: 0.0, step: m.bank.samples[id].rate / SOUND_RATE.to_f64(), from: n.from
+        x: n.x, y: n.y, everywhere: n.everywhere, left: left, right: right, want_left: left, want_right: right
+    })
+}
+
+/// Play a sound that belongs to no place, such as a menu's.
+pub fn play_sound(mut m: Mixer, name: str) {
+    start_sound(mut m, Noise { name: name.clone(), from: FROM_NOWHERE, x: 0.0, y: 0.0, everywhere: true }, 0.75, 0.75)
+}
+
+/// Start the noises of this tic, and move the ones still playing.
+pub fn hear(mut m: Mixer, g: Game) {
+    let p = g.player
+    for i in 0..m.playing.len() {
+        let v = m.playing[i]
+        if v.everywhere { continue }
+        if v.from >= 0 && v.from.to_u64() < g.actors.len() {
+            let a = v.from.to_u64()
+            // a place that has been given to something else is somewhere else
+            if !g.actors[a].gone && std.f64.hypot(g.actors[a].x - v.x, g.actors[a].y - v.y) < 64.0 {
+                m.playing[i].x = g.actors[a].x
+                m.playing[i].y = g.actors[a].y
+            }
+        }
+        let (l, r) = loudness(m.playing[i].x, m.playing[i].y, p.x, p.y, p.angle)
+        m.playing[i].want_left = l
+        m.playing[i].want_right = r
+    }
+    for n in g.noises {
+        let (l, r) = if n.everywhere { (0.75f64, 0.75f64) } else { loudness(n.x, n.y, p.x, p.y, p.angle) }
+        start_sound(mut m, n, l, r)
+    }
+}
+
+/// Mix the next samples: 16 bits for the left, then 16 for the right.
+pub fn mix(mut m: Mixer, count: u64, mut out: std.bytes.Bytes) {
+    let gain = if m.muted { 0.0 } else { m.volume * 130.0 }
+    for _ in 0..count {
+        let left: f64 = 0.0
+        let right: f64 = 0.0
+        for i in 0..m.playing.len() {
+            let v = m.playing[i]
+            let k = v.at.to_u64()
+            let n = m.bank.samples[v.sample].data.len()
+            if k >= n { continue }
+            let a = m.bank.samples[v.sample].data[k].to_f64()
+            let b = if k + 1 < n { m.bank.samples[v.sample].data[k + 1].to_f64() } else { 0.0 }
+            let s = a + (b - a) * (v.at - k.to_f64())
+            left += s * v.left
+            right += s * v.right
+            m.playing[i].at = v.at + v.step
+            // a change of loudness is spread out, or it would crackle
+            m.playing[i].left = v.left + (v.want_left - v.left) * 0.004
+            m.playing[i].right = v.right + (v.want_right - v.right) * 0.004
+        }
+        let (ml, mr) = music_sample(mut m.music)
+        if m.muted { ml = 0.0; mr = 0.0 }
+        push_sample(mut out, left * gain + ml * MUSIC_GAIN)
+        push_sample(mut out, right * gain + mr * MUSIC_GAIN)
+    }
+    let i: u64 = 0
+    while i < m.playing.len() {
+        if m.playing[i].at >= m.bank.samples[m.playing[i].sample].data.len().to_f64() { drop_at(mut m.playing, i) } else { i += 1 }
+    }
+}
+
+/// Ease a sample that is too loud under the limit, as cutting it off is harsh.
+fn soften(v: f64) -> f64 {
+    let over = std.f64.abs(v) - 20000.0
+    if over <= 0.0 { return v }
+    let eased = 20000.0 + over / (1.0 + over / 12700.0)
+    if v < 0.0 { -eased } else { eased }
+}
+
+/// Add a 16 bit sample, low byte first.
+fn push_sample(mut out: std.bytes.Bytes, v: f64) {
+    let s = (soften(v) + 32768.0).to_u32() ^ 0x8000
+    out.push_byte((s & 255).to_u8())
+    out.push_byte((s >> 8 & 255).to_u8())
+}
+
+/// The programs that can take sound to the speakers, the best first.
+fn player_command(n: u64) -> std.sys.Command {
+    let (program, args): (str, str) = match n {
+        0 => ("pw-cat", "-p -a --rate 44100 --channels 2 --format s16 --latency 20ms --media-role Game -")
+        1 => ("pacat", "--raw --rate=44100 --channels=2 --format=s16le --latency-msec=40 --client-name=blood-doom")
+        _ => ("aplay", "-q -t raw -f S16_LE -r 44100 -c 2 --buffer-time=60000 -")
+    }
+    let cmd = std.sys.command(program)
+    for word in args.split(" ") { cmd.args.push(word.clone()) }
+    cmd
+}
+
+/// The way to the speakers.
+pub struct Speaker {
+    /// The program playing the sound, if one could be started.
+    player: Vec<std.sys.IoChild>
+    /// What it has not taken yet.
+    waiting: std.bytes.Bytes
+    started: f64
+    /// How many samples it has been given since then.
+    given: u64
+}
+
+/// Start the first program that works, or none.
+pub fn open_speaker(wanted: bool) -> Speaker needs { std.sys.Process } {
+    let s = Speaker { player: Vec.new_linear<std.sys.IoChild>(), waiting: std.bytes.Bytes.new(), started: 0.0, given: 0 }
+    if !wanted { return s }
+    for n in 0u64..3 {
+        let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }
+        let child = try { std.sys.spawn_io(player_command(n), options)? } catch { std.sys.IoError { .. } => continue }
+        // one with no sound server to talk to gives up at once
+        let ended = try { std.sys.IoChild.wait_within(mut child, 80000000)?.is_some() } catch { std.sys.IoError { .. } => true }
+        if ended { std.sys.IoChild.abort(move child); continue }
+        s.player.push_linear(move child)
+        break
+    }
+    s
+}
+
+/// Stop the program.
+pub fn close_speaker(move s: Speaker) needs { std.sys.Process } {
+    let Speaker { player, .. } = move s
+    Vec.drain_with(move player) { move c => std.sys.IoChild.abort(move c) }
+}
+
+/// Give the speakers sound to last until a little after the next tic.
+pub fn feed_speaker(mut s: Speaker, mut m: Mixer, now: f64) {
+    if s.player.len() == 0 { return }
+    if s.waiting.len() == 0 {
+        let due = ((now - s.started + 0.05) * SOUND_RATE.to_f64()).to_u64()
+        // at the start, or after a long wait, there is nothing to make up for
+        if due > s.given + SOUND_RATE / 4 || now < s.started {
+            s.started = now
+            s.given = 0
+            due = SOUND_RATE / 20
+        }
+        if due <= s.given { return }
+        mix(mut m, due - s.given, mut s.waiting)
+        s.given = due
+    }
+    let sent = try { std.sys.IoChild.write_some(mut s.player[0], s.waiting.view_of())? } catch { std.sys.IoError { .. } => 0 }
+    if sent >= s.waiting.len() { s.waiting.clear(); return }
+    if sent > 0 {
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(s.waiting.view_of()[sent..s.waiting.len()])
+        s.waiting = rest
+    }
+}

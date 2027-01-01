@@ -1,0 +1,697 @@
+namespace blood_doom
+
+/// Whether a thing can be shot.
+fn is_target(a: Actor) -> bool {
+    !a.gone && a.state != ACTOR_DEAD && a.health > 0 && (is_monster(a.kind) || a.kind == 2035)
+}
+
+/// How far along a ray a round thing is, or -1 if the ray misses it.
+fn ray_hits(ax: f64, ay: f64, dx: f64, dy: f64, x: f64, y: f64, r: f64) -> f64 {
+    let along = (x - ax) * dx + (y - ay) * dy
+    if along <= 0.0 { return -1.0 }
+    let off = std.f64.abs((x - ax) * dy - (y - ay) * dx)
+    if off > r { -1.0 } else { along }
+}
+
+/// The slope at which a shot meets the nearest thing it could hit.
+pub fn aim(g: Game, x: f64, y: f64, z: f64, angle: f64, range: f64, who: i64) -> Option<f64> {
+    let (dy, dx) = std.f64.sin_cos(angle)
+    let best = range
+    let slope: Option<f64> = .None
+    for i in 0..g.actors.len() {
+        let a = g.actors[i]
+        if i.to_i64() == who || !is_target(a) { continue }
+        let along = ray_hits(x, y, dx, dy, a.x, a.y, a.radius)
+        if along < 0.0 || along >= best { continue }
+        let .Some((low, high)) = sight(g.level, x, y, z, x + dx * along, y + dy * along, a.z, a.z + a.height) else { continue }
+        // the steepest Doom lets anyone shoot
+        if low > 0.625 || high < -0.625 { continue }
+        best = along
+        slope = .Some((std.f64.max(low, -0.625) + std.f64.min(high, 0.625)) / 2.0)
+    }
+    slope
+}
+
+/// Shoot along a line, and hurt or mark the first thing in the way.
+pub fn line_attack(mut g: Game, x: f64, y: f64, z: f64, angle: f64, slope: f64, range: f64, damage: i32, who: i64) {
+    let (dy, dx) = std.f64.sin_cos(angle)
+    let (wall, line) = trace_shot(g.level, x, y, z, dx, dy, slope, range)
+    let best = wall
+    let hit: i64 = -1
+    for i in 0..g.actors.len() {
+        let a = g.actors[i]
+        if i.to_i64() == who || !is_target(a) { continue }
+        let along = ray_hits(x, y, dx, dy, a.x, a.y, a.radius)
+        if along < 0.0 { continue }
+        // the near edge of the thing, so that one in a corner can be hit
+        let near = std.f64.max(along - a.radius, 0.0)
+        if near >= best { continue }
+        let at = z + slope * along
+        if at < a.z || at > a.z + a.height { continue }
+        best = near
+        hit = i.to_i64()
+    }
+    if who != TARGET_PLAYER && g.player.health > 0 {
+        let along = ray_hits(x, y, dx, dy, g.player.x, g.player.y, PLAYER_RADIUS)
+        let at = z + slope * along
+        if along >= 0.0 && along - PLAYER_RADIUS < best && at >= g.player.z && at <= g.player.z + PLAYER_HEIGHT {
+            hurt_player(mut g, damage)
+            return
+        }
+    }
+    let back = std.f64.max(best - 4.0, 0.0)
+    let px = x + dx * back
+    let py = y + dy * back
+    let pz = z + slope * back
+    if hit >= 0 {
+        if g.actors[hit.to_u64()].kind == 2035 { spawn_effect(mut g, "PUFF", "A4* B4 C4 D4", px, py, pz) }
+        else { spawn_effect(mut g, "BLUD", if damage > 12 { "C8 B8 A8" } else { "B8 A8" }, px, py, pz) }
+        damage_actor(mut g, hit.to_u64(), damage, who)
+        return
+    }
+    if line == NO_ID { return }
+    let ld = g.level.lines[line.to_u64()]
+    if who == TARGET_PLAYER && line_rule(ld.special).by == BY_SHOT { press_line(mut g, line) }
+    // a shot at the sky leaves no mark
+    if ld.front_sector >= 0 {
+        let f = g.level.sectors[ld.front_sector.to_u64()]
+        if f.ceil_tex == "F_SKY1" && pz > f.ceil_h { return }
+        if ld.back_sector >= 0 {
+            let b = g.level.sectors[ld.back_sector.to_u64()]
+            if b.ceil_tex == "F_SKY1" && pz > b.ceil_h { return }
+        }
+    }
+    spawn_effect(mut g, "PUFF", "A4* B4 C4 D4", px, py, pz)
+}
+
+/// Where the thing an actor is fighting is: its place and its feet.
+fn target_position(g: Game, index: u64) -> (f64, f64, f64, i64) {
+    let t = g.actors[index].target
+    if t == TARGET_PLAYER && g.player.health > 0 && !g.targets_off { return (g.player.x, g.player.y, g.player.z, t) }
+    if t >= 0 {
+        let i = t.to_u64()
+        if i < g.actors.len() && g.actors[i].state != ACTOR_DEAD && !g.actors[i].gone {
+            return (g.actors[i].x, g.actors[i].y, g.actors[i].z, t)
+        }
+    }
+    (0.0, 0.0, 0.0, TARGET_NONE)
+}
+
+/// Whether an actor can see a standing thing.
+fn sees(g: Game, index: u64, x: f64, y: f64, z: f64) -> bool {
+    let a = g.actors[index]
+    sight(g.level, a.x, a.y, a.z + a.height * 0.75, x, y, z, z + PLAYER_HEIGHT).is_some()
+}
+
+/// Turn a monster on something.
+pub fn wake(mut g: Game, index: u64, target: i64) {
+    g.actors[index].target = target
+    g.actors[index].ai = AI_CHASE
+    g.actors[index].state = ACTOR_AWAKE
+    g.actors[index].reaction = monster_info(g.actors[index].kind).reaction_time
+}
+
+/// Hurt a monster or a barrel.
+pub fn damage_actor(mut g: Game, index: u64, amount: i32, attacker: i64) {
+    if g.actors[index].state == ACTOR_DEAD || g.actors[index].gone || amount <= 0 { return }
+    let kind = g.actors[index].kind
+    g.actors[index].health = g.actors[index].health - amount
+    if g.actors[index].health <= 0 {
+        kill_actor(mut g, index, attacker)
+        return
+    }
+    if !is_monster(kind) { return }
+    let info = monster_info(kind)
+    if random_below(mut g, 256) < info.pain_chance.to_u64() && !g.actors[index].charging {
+        g.actors[index].ai = AI_PAIN
+        g.actors[index].script = ""
+        g.actors[index].pain_timer = 0.2
+        pain_noise(mut g, index)
+        g.actors[index].state = ACTOR_AWAKE
+    }
+    if attacker == TARGET_NONE || attacker == index.to_i64() { return }
+    if attacker >= 0 {
+        let a = attacker.to_u64()
+        // nobody holds a grudge against an arch-vile
+        if a >= g.actors.len() || g.actors[a].kind == 64 || will_not_infight(kind, g.actors[a].kind) { return }
+    }
+    g.actors[index].target = attacker
+    g.actors[index].reaction = 0.0
+    if g.actors[index].ai == AI_IDLE { g.actors[index].ai = AI_CHASE; g.actors[index].state = ACTOR_AWAKE }
+}
+
+/// A monster or a barrel dies.
+fn kill_actor(mut g: Game, index: u64, killer: i64) {
+    let kind = g.actors[index].kind
+    // overkill blows the smaller ones to bits
+    let gibbed = g.actors[index].health < -monster_info(kind).health
+    g.actors[index].state = ACTOR_DEAD
+    g.actors[index].ai = AI_DEAD
+    g.actors[index].solid = false
+    g.actors[index].charging = false
+    g.actors[index].health = 0
+    g.actors[index].owner = killer
+    g.actors[index].script = death_script(kind, gibbed)
+    g.actors[index].script_tic = 0.0
+    if kind == 2035 { g.actors[index].sprite = "BEXP"; actor_noise(mut g, index, "BAREXP"); return }
+    death_noise(mut g, index, gibbed && death_script(kind, true) != death_script(kind, false))
+    if kind != 88 { g.kills = g.kills + 1 }
+    if killer == TARGET_PLAYER { g.score = g.score + 100 }
+    let x = g.actors[index].x
+    let y = g.actors[index].y
+    let z = g.actors[index].z
+    match kind {
+        71 => {
+            for turn in [1.5708f64, 3.1416, 4.7124] { spawn_lost_soul(mut g, index, g.actors[index].angle + turn) }
+        }
+        // the dead drop what they fought with
+        3004 | 84 => drop_item(mut g, 2007, x, y, z)
+        9 => drop_item(mut g, 2001, x, y, z)
+        65 => drop_item(mut g, 2002, x, y, z)
+        88 => g.finished = true
+        _ => {}
+    }
+    last_of_kind(mut g, kind)
+}
+
+/// Leave an item where a monster died.
+fn drop_item(mut g: Game, kind: u16, x: f64, y: f64, z: f64) {
+    let info = thing_info(kind)
+    let a = plain_actor(kind, x, y, z)
+    a.sprite = info.sprite.clone()
+    a.frames = info.frames.clone()
+    g.actors.push(a)
+}
+
+/// Some maps wait for the last monster of a kind to die.
+fn last_of_kind(mut g: Game, kind: u16) {
+    let wanted = (g.map_name == "MAP07" && (kind == 67 || kind == 68)) || kind == 72
+    if !wanted { return }
+    for a in g.actors { if a.kind == kind && a.state != ACTOR_DEAD && !a.gone { return } }
+    if kind == 72 { run_tag(mut g, 666, .DoorOpen) }
+    else if kind == 67 { run_tag(mut g, 666, .FloorToLowest) }
+    else { run_tag(mut g, 667, .FloorByTexture) }
+}
+
+/// Let everything that is not the player act.
+pub fn update_actors(mut g: Game, dt: f64) {
+    let count = g.actors.len()
+    for i in 0..count {
+        if g.actors[i].gone { continue }
+        g.actors[i].anim = g.actors[i].anim + dt
+        if g.actors[i].missile != MISSILE_NONE { update_missile(mut g, i, dt); continue }
+        if g.actors[i].state == ACTOR_DEAD { update_dying(mut g, i, dt); continue }
+        if !is_monster(g.actors[i].kind) || g.monsters_off { continue }
+        update_monster(mut g, i, dt)
+    }
+}
+
+/// Play out a death, an explosion or an effect.
+fn update_dying(mut g: Game, index: u64, dt: f64) {
+    if g.actors[index].script == "" { return }
+    let from = g.actors[index].script_tic
+    let to = from + dt * TICS_PER_SEC
+    g.actors[index].script_tic = to
+    if script_shots(g.actors[index].script, from, to) > 0 {
+        radius_attack(mut g, g.actors[index].x, g.actors[index].y, g.actors[index].z, 128.0, g.actors[index].owner)
+    }
+    if script_at(g.actors[index].script, to).over { g.actors[index].gone = true }
+    if g.actors[index].kind == 0 { return }
+    // what dies in the air comes down
+    if g.actors[index].flying && !g.actors[index].hanging {
+        let floor = g.level.sectors[sector_under(g.level, g.actors[index].x, g.actors[index].y).to_u64()].floor_h
+        g.actors[index].z = std.f64.max(g.actors[index].z - 200.0 * dt, floor)
+    }
+}
+
+/// Whether a monster notices the player: it has to see them, and unless they
+/// are very close they have to be in front of it.
+fn notices_player(g: Game, index: u64) -> bool {
+    if g.targets_off || g.player.health <= 0 { return false }
+    let a = g.actors[index]
+    let dx = g.player.x - a.x
+    let dy = g.player.y - a.y
+    let dist = std.f64.hypot(dx, dy)
+    if dist > SIGHT_RANGE { return false }
+    if dist > MELEE_RANGE && dx * std.f64.cos(a.angle) + dy * std.f64.sin(a.angle) < 0.0 { return false }
+    sees(g, index, g.player.x, g.player.y, g.player.z)
+}
+
+/// Let one monster think.
+fn update_monster(mut g: Game, index: u64, dt: f64) {
+    let info = monster_info(g.actors[index].kind)
+    if info.speed == 0 { 
+        if g.actors[index].ai == AI_PAIN {
+            g.actors[index].pain_timer = g.actors[index].pain_timer - dt
+            if g.actors[index].pain_timer <= 0.0 { g.actors[index].ai = AI_IDLE }
+        }
+        return
+    }
+    g.actors[index].attack_timer = g.actors[index].attack_timer - dt
+    if g.actors[index].charging { charge(mut g, index, dt); return }
+    if g.actors[index].ai == AI_PAIN {
+        g.actors[index].pain_timer = g.actors[index].pain_timer - dt
+        if g.actors[index].pain_timer <= 0.0 { g.actors[index].ai = if g.actors[index].target == TARGET_NONE { AI_IDLE } else { AI_CHASE } }
+        return
+    }
+    let (tx, ty, tz, target) = target_position(g, index)
+    if target == TARGET_NONE {
+        g.actors[index].target = TARGET_NONE
+        g.actors[index].ai = AI_IDLE
+        g.actors[index].script = ""
+        if notices_player(g, index) { wake(mut g, index, TARGET_PLAYER); sight_noise(mut g, index) }
+        return
+    }
+    if g.actors[index].ai == AI_ATTACK { update_attack(mut g, index, tx, ty, tz, dt); return }
+    if g.actors[index].reaction > 0.0 { g.actors[index].reaction = g.actors[index].reaction - dt }
+    if g.actors[index].kind == 64 { raise_corpse(mut g, index) }
+    let dist = std.f64.hypot(tx - g.actors[index].x, ty - g.actors[index].y)
+    if g.actors[index].attack_timer <= 0.0 && start_attack(mut g, index, tx, ty, tz, dist) { return }
+    walk(mut g, index, tx, ty, tz, dt)
+    walk_noise(mut g, index)
+}
+
+/// Start an attack, if the target is in reach and the dice say so.
+fn start_attack(mut g: Game, index: u64, tx: f64, ty: f64, tz: f64, dist: f64) -> bool {
+    let atk = g.actors[index].attack
+    let kind = g.actors[index].kind
+    if atk == ATTACK_NONE { return false }
+    let claw = atk & ATTACK_MELEE != 0 && dist < MELEE_RANGE + 16.0
+    if !claw {
+        if atk & (ATTACK_HITSCAN | ATTACK_MISSILE | ATTACK_SKULL | ATTACK_FIRE | ATTACK_SOUL) == 0 { return false }
+        if g.actors[index].reaction > 0.0 { return false }
+        if kind == 64 && dist > 896.0 { return false }
+        if kind == 66 && dist < 196.0 { return false }
+        // the further away, the less often, as Doom has it
+        let miss = dist - 64.0
+        if atk & ATTACK_MELEE == 0 { miss = miss - 128.0 }
+        if kind == 16 || kind == 7 || kind == 3006 { miss = miss / 2.0 }
+        miss = std.f64.clamp(miss, 0.0, if kind == 16 { 160.0 } else { 200.0 })
+        g.actors[index].attack_timer = 0.2
+        if random_below(mut g, 256) < miss.to_u64() { return false }
+    }
+    if !sees(g, index, tx, ty, tz) { return false }
+    g.actors[index].clawing = claw
+    g.actors[index].ai = AI_ATTACK
+    g.actors[index].script = attack_script(kind, claw)
+    windup_noise(mut g, index, claw)
+    g.actors[index].script_tic = 0.0
+    g.actors[index].angle = std.f64.atan2(ty - g.actors[index].y, tx - g.actors[index].x)
+    true
+}
+
+/// Carry on with an attack, letting its shots go as their frames come up.
+fn update_attack(mut g: Game, index: u64, tx: f64, ty: f64, tz: f64, dt: f64) {
+    let from = g.actors[index].script_tic
+    let to = from + dt * TICS_PER_SEC
+    g.actors[index].script_tic = to
+    let shots = script_shots(g.actors[index].script, from, to)
+    for _ in 0..shots {
+        g.actors[index].angle = std.f64.atan2(ty - g.actors[index].y, tx - g.actors[index].x)
+        strike(mut g, index, tx, ty, tz)
+    }
+    if !script_at(g.actors[index].script, to).over || g.actors[index].ai != AI_ATTACK { return }
+    // the ones with big guns keep firing while they can see
+    let refire = monster_info(g.actors[index].kind).refire
+    if refire > 0 && random_below(mut g, 256) >= refire.to_u64() && sees(g, index, tx, ty, tz) {
+        g.actors[index].script_tic = if g.actors[index].kind == 7 || g.actors[index].kind == 68 { 20.0 } else { 10.0 }
+        return
+    }
+    g.actors[index].ai = AI_CHASE
+    g.actors[index].script = ""
+    g.actors[index].attack_timer = 0.3 + random_below(mut g, 100).to_f64() / 100.0
+}
+
+/// Do what an attack does when its moment comes.
+fn strike(mut g: Game, index: u64, tx: f64, ty: f64, tz: f64) {
+    let info = monster_info(g.actors[index].kind)
+    let atk = g.actors[index].attack
+    let x = g.actors[index].x
+    let y = g.actors[index].y
+    let z = g.actors[index].z + 32.0
+    let dist = std.f64.max(std.f64.hypot(tx - x, ty - y), 1.0)
+    let angle = g.actors[index].angle
+    let slope = (tz + 32.0 - z) / dist
+    let me = index.to_i64()
+    if g.actors[index].clawing {
+        if dist >= MELEE_RANGE + 20.0 { return }
+        let kind = g.actors[index].kind
+        if kind == 3001 || kind == 3003 || kind == 69 { actor_noise(mut g, index, "CLAW") }
+        if kind == 66 { actor_noise(mut g, index, "SKEPCH") }
+        let damage = info.melee_min + random_below(mut g, (info.melee_max - info.melee_min + 1).to_u64()).to_i32()
+        if g.actors[index].target == TARGET_PLAYER { hurt_player(mut g, damage) }
+        else { damage_actor(mut g, g.actors[index].target.to_u64(), damage, me) }
+        return
+    }
+    if atk & ATTACK_HITSCAN != 0 {
+        actor_noise(mut g, index, if g.actors[index].kind == 3004 { "PISTOL" } else { "SHOTGN" })
+        for _ in 0..info.shots {
+            let off = random_spread(mut g) * 0.3927
+            let damage = 3 * (1 + random_below(mut g, 5).to_i32())
+            line_attack(mut g, x, y, z, angle + off, slope, SIGHT_RANGE, damage, me)
+        }
+        return
+    }
+    if atk & ATTACK_FIRE != 0 { spawn_hellfire(mut g, index); return }
+    if atk & ATTACK_SOUL != 0 { spawn_lost_soul(mut g, index, angle); return }
+    if atk & ATTACK_SKULL != 0 {
+        g.actors[index].charging = true
+        actor_noise(mut g, index, "SKLATK")
+        g.actors[index].vz = (tz + 28.0 - g.actors[index].z) / dist
+        g.actors[index].timer = 3.0
+        return
+    }
+    if atk & ATTACK_MISSILE == 0 { return }
+    g.thrown = g.thrown + 1
+    let _ = launch(mut g, info.missile, x, y, z, angle, slope, me, g.actors[index].target)
+    if info.special == SPECIAL_MANCUBUS {
+        // the two barrels point a little apart, and swing as it fires
+        g.thrown = g.thrown + 1
+        let off = if g.actors[index].script_tic < 35.0 { 0.19635 } else if g.actors[index].script_tic < 55.0 { -0.19635 } else { 0.09817 }
+        let _ = launch(mut g, info.missile, x, y, z, angle + off, slope, me, g.actors[index].target)
+    }
+}
+
+/// Try to take one step in a direction.
+fn step_to(mut g: Game, index: u64, angle: f64, step: f64, tz: f64) -> bool {
+    let a = g.actors[index]
+    let (sin, cos) = std.f64.sin_cos(angle)
+    let x = a.x + cos * step
+    let y = a.y + sin * step
+    let ox = a.x
+    let oy = a.y
+    let z = a.z
+    let r = a.radius
+    let h = a.height
+    let flies = a.flying
+    let s = feel(g.level, x, y, r, true)
+    if s.wall == NO_ID && s.step != NO_ID && !flies && s.ceil - s.floor < h {
+        // a shut door: monsters know how to open the plain ones
+        let ld = g.level.lines[s.step.to_u64()]
+        if ld.special == 1 && ld.back_sector >= 0 && mover_of(g, ld.back_sector.to_u32()).is_none() { let _ = run_line(mut g, s.step, index.to_i64()) }
+    }
+    if !can_step(s, z, h, !flies, true) { return false }
+    if blocked_by_thing(g, x, y, z, r, h, index.to_i64()) { return false }
+    g.actors[index].x = x
+    g.actors[index].y = y
+    if flies {
+        let want = tz + 8.0
+        let now = z + std.f64.clamp(want - z, -step, step)
+        g.actors[index].z = std.f64.clamp(now, s.floor, std.f64.max(s.ceil - h, s.floor))
+    } else {
+        g.actors[index].z = s.floor
+    }
+    cross_lines(mut g, ox, oy, x, y, index.to_i64())
+    true
+}
+
+/// Walk towards the target, trying other ways round when something is in the
+/// way, as Doom's monsters do.
+fn walk(mut g: Game, index: u64, tx: f64, ty: f64, tz: f64, dt: f64) {
+    let step = g.actors[index].speed * dt
+    let dx = tx - g.actors[index].x
+    let dy = ty - g.actors[index].y
+    let straight = std.f64.atan2(dy, dx)
+    if std.f64.hypot(dx, dy) < g.actors[index].radius + PLAYER_RADIUS { g.actors[index].angle = straight; return }
+    g.actors[index].heading_timer = g.actors[index].heading_timer - dt
+    if g.actors[index].heading_timer > 0.0 && step_to(mut g, index, g.actors[index].heading, step, tz) { return }
+    let side = if random_below(mut g, 2) == 0 { 1.0 } else { -1.0 }
+    for turn in [0.0f64, 0.7854 * side, -0.7854 * side, 1.5708 * side, -1.5708 * side, 2.3562 * side, -2.3562 * side, 3.1416] {
+        if !step_to(mut g, index, straight + turn, step, tz) { continue }
+        g.actors[index].heading = straight + turn
+        g.actors[index].angle = straight + turn
+        g.actors[index].heading_timer = if turn == 0.0 { 0.1 } else { 0.3 + random_below(mut g, 60).to_f64() / 100.0 }
+        return
+    }
+}
+
+/// Fly a lost soul at what it is after, until it hits something.
+fn charge(mut g: Game, index: u64, dt: f64) {
+    g.actors[index].timer = g.actors[index].timer - dt
+    let parts: u64 = (700.0 * dt / 10.0).to_u64() + 1
+    let step = 700.0 * dt / parts.to_f64()
+    let (sin, cos) = std.f64.sin_cos(g.actors[index].angle)
+    for _ in 0..parts {
+        let x = g.actors[index].x + cos * step
+        let y = g.actors[index].y + sin * step
+        let z = g.actors[index].z + g.actors[index].vz * step
+        let r = g.actors[index].radius
+        let damage = 3 * (1 + random_below(mut g, 8).to_i32())
+        if std.f64.abs(g.player.x - x) < r + PLAYER_RADIUS && std.f64.abs(g.player.y - y) < r + PLAYER_RADIUS && z < g.player.z + PLAYER_HEIGHT && z + 56.0 > g.player.z {
+            hurt_player(mut g, damage)
+            stop_charge(mut g, index)
+            return
+        }
+        for i in 0..g.actors.len() {
+            if i == index || !is_target(g.actors[i]) { continue }
+            let reach = r + g.actors[i].radius
+            if std.f64.abs(g.actors[i].x - x) >= reach || std.f64.abs(g.actors[i].y - y) >= reach { continue }
+            if z > g.actors[i].z + g.actors[i].height || z + 56.0 < g.actors[i].z { continue }
+            if g.actors[i].kind != 3006 { damage_actor(mut g, i, damage, index.to_i64()) }
+            stop_charge(mut g, index)
+            return
+        }
+        let s = feel(g.level, x, y, r, false)
+        if s.wall != NO_ID || s.floor > z + 24.0 || s.ceil < z + 56.0 - 24.0 || s.ceil - s.floor < 56.0 || g.actors[index].timer <= 0.0 { stop_charge(mut g, index); return }
+        g.actors[index].x = x
+        g.actors[index].y = y
+        g.actors[index].z = std.f64.clamp(z, s.floor, s.ceil - 56.0)
+    }
+}
+
+fn stop_charge(mut g: Game, index: u64) {
+    g.actors[index].charging = false
+    g.actors[index].ai = AI_CHASE
+    g.actors[index].script = ""
+    g.actors[index].attack_timer = 0.6
+}
+
+/// The arch-vile raises the dead.
+fn raise_corpse(mut g: Game, index: u64) {
+    let ax = g.actors[index].x
+    let ay = g.actors[index].y
+    for i in 0..g.actors.len() {
+        if g.actors[i].state != ACTOR_DEAD || g.actors[i].gone || !can_be_raised(g.actors[i].kind) { continue }
+        if !script_at(g.actors[i].script, g.actors[i].script_tic).done { continue }
+        let reach = g.actors[i].radius + 20.0
+        if std.f64.abs(g.actors[i].x - ax) > reach || std.f64.abs(g.actors[i].y - ay) > reach { continue }
+        g.actors[i].state = ACTOR_AWAKE
+        g.actors[i].ai = AI_CHASE
+        g.actors[i].health = monster_info(g.actors[i].kind).health
+        g.actors[i].target = g.actors[index].target
+        g.actors[i].reaction = 0.5
+        g.actors[i].script = ""
+        g.actors[i].solid = true
+        actor_noise(mut g, i, "SLOP")
+        return
+    }
+}
+
+/// Send a missile on its way.
+pub fn launch(mut g: Game, kind: u8, x: f64, y: f64, z: f64, angle: f64, slope: f64, owner: i64, target: i64) -> u64 {
+    let m = missile_info(kind)
+    let a = plain_actor(0, x, y, z)
+    a.sprite = m.sprite.clone()
+    a.frames = if kind == MISSILE_ROCKET { "A" } else { "AB" }
+    a.bright = true
+    a.flying = true
+    a.angle = angle
+    a.vz = slope
+    a.radius = m.radius
+    a.height = m.height
+    a.missile = kind
+    a.damage = m.damage
+    a.speed = m.speed * TICS_PER_SEC
+    a.owner = owner
+    a.target = target
+    let index = add_actor(mut g, move a)
+    actor_noise(mut g, index, throw_noise(kind))
+    index
+}
+
+/// The arch-vile sets its target on fire.
+fn spawn_hellfire(mut g: Game, index: u64) {
+    let (tx, ty, tz, target) = target_position(g, index)
+    if target == TARGET_NONE { return }
+    g.thrown = g.thrown + 1
+    let i = launch(mut g, MISSILE_HELLFIRE, tx, ty, tz, 0.0, 0.0, index.to_i64(), target)
+    g.actors[i].frames = "ABCDEFGH"
+    g.actors[i].timer = 1.8
+}
+
+/// The fire sits on its target until it goes off.
+fn update_hellfire(mut g: Game, index: u64, dt: f64) {
+    g.actors[index].timer = g.actors[index].timer - dt
+    let (tx, ty, tz, target) = target_position(g, index)
+    let vile = g.actors[index].owner.to_u64()
+    if target == TARGET_NONE || g.actors[vile].state == ACTOR_DEAD { g.actors[index].gone = true; return }
+    let seen = sees(g, vile, tx, ty, tz)
+    if seen { g.actors[index].x = tx; g.actors[index].y = ty; g.actors[index].z = tz }
+    if g.actors[index].timer > 0.0 { return }
+    g.actors[index].gone = true
+    if !seen { return }
+    actor_noise(mut g, vile, "BAREXP")
+    if target == TARGET_PLAYER {
+        hurt_player(mut g, 20)
+        g.player.vz = 10.0
+        g.player.z = g.player.z + 1.0
+    } else {
+        damage_actor(mut g, target.to_u64(), 20, vile.to_i64())
+    }
+    radius_attack(mut g, tx, ty, tz, 70.0, vile.to_i64())
+}
+
+/// Move a missile.
+fn update_missile(mut g: Game, index: u64, dt: f64) {
+    let kind = g.actors[index].missile
+    if kind == MISSILE_HELLFIRE { update_hellfire(mut g, index, dt); return }
+    let m = missile_info(kind)
+    if m.homing {
+        let (tx, ty, tz, target) = target_position(g, index)
+        if target != TARGET_NONE {
+            let dx = tx - g.actors[index].x
+            let dy = ty - g.actors[index].y
+            let off = std.f64.rem_euclid(std.f64.atan2(dy, dx) - g.actors[index].angle + std.f64.PI, std.f64.TAU) - std.f64.PI
+            g.actors[index].angle = g.actors[index].angle + std.f64.clamp(off, -2.5 * dt, 2.5 * dt)
+            let want = (tz + 32.0 - g.actors[index].z) / std.f64.max(std.f64.hypot(dx, dy), 1.0)
+            g.actors[index].vz = g.actors[index].vz + std.f64.clamp(want - g.actors[index].vz, -2.0 * dt, 2.0 * dt)
+        }
+    }
+    let owner = g.actors[index].owner
+    let far = g.actors[index].speed * dt
+    let parts = (far / 10.0).to_u64() + 1
+    let step = far / parts.to_f64()
+    let (sin, cos) = std.f64.sin_cos(g.actors[index].angle)
+    for _ in 0..parts {
+        let x = g.actors[index].x + cos * step
+        let y = g.actors[index].y + sin * step
+        let z = g.actors[index].z + g.actors[index].vz * step
+        if owner != TARGET_PLAYER && g.player.health > 0 {
+            let reach = m.radius + PLAYER_RADIUS
+            if std.f64.abs(g.player.x - x) < reach && std.f64.abs(g.player.y - y) < reach && z < g.player.z + PLAYER_HEIGHT && z + m.height > g.player.z {
+                hurt_player(mut g, m.damage * (1 + random_below(mut g, 8).to_i32()))
+                explode(mut g, index)
+                return
+            }
+        }
+        for i in 0..g.actors.len() {
+            if i.to_i64() == owner || i == index { continue }
+            let a = g.actors[i]
+            let reach = m.radius + a.radius
+            if std.f64.abs(a.x - x) >= reach || std.f64.abs(a.y - y) >= reach { continue }
+            if z >= a.z + a.height || z + m.height <= a.z { continue }
+            if !is_target(a) {
+                if !a.solid || a.gone { continue }
+                explode(mut g, index)
+                return
+            }
+            // a monster's own kind shrugs its missiles off
+            let kin = owner >= 0 && will_not_infight(g.actors[owner.to_u64()].kind, a.kind)
+            if !kin { damage_actor(mut g, i, m.damage * (1 + random_below(mut g, 8).to_i32()), owner) }
+            explode(mut g, index)
+            return
+        }
+        let (_, line) = trace_shot(g.level, g.actors[index].x, g.actors[index].y, z + m.height / 2.0, cos, sin, 0.0, step + m.radius)
+        let s = g.level.sectors[sector_under(g.level, x, y).to_u64()]
+        let sky = s.ceil_tex == "F_SKY1" && z + m.height > s.ceil_h
+        if line != NO_ID || z < s.floor_h || z + m.height > s.ceil_h {
+            if sky { g.actors[index].gone = true; g.actors[index].missile = MISSILE_NONE; return }
+            explode(mut g, index)
+            return
+        }
+        g.actors[index].x = x
+        g.actors[index].y = y
+        g.actors[index].z = z
+    }
+}
+
+/// A missile comes to an end.
+fn explode(mut g: Game, index: u64) {
+    let kind = g.actors[index].missile
+    let x = g.actors[index].x
+    let y = g.actors[index].y
+    let z = g.actors[index].z
+    let owner = g.actors[index].owner
+    let (sprite, script): (str, str) = match kind {
+        MISSILE_ROCKET => ("MISL", "B8* C6* D4*")
+        MISSILE_PLASMA => ("PLSE", "A4* B4* C4* D4* E4*")
+        MISSILE_ARACHNOTRON => ("APBX", "A5* B5* C5* D5* E5*")
+        MISSILE_TRACER => ("FBXP", "A8* B6* C4*")
+        MISSILE_MANCUBUS => ("MISL", "B8* C6* D4*")
+        MISSILE_BFG => ("BFE1", "A8* B8* C8* D8* E8* F8*")
+        _ => (g.actors[index].sprite.clone(), "C6* D6* E6*")
+    }
+    g.actors[index].sprite = sprite
+    g.actors[index].script = script
+    actor_noise(mut g, index, burst_noise(kind))
+    g.actors[index].script_tic = 0.0
+    g.actors[index].missile = MISSILE_NONE
+    g.actors[index].state = ACTOR_DEAD
+    if kind == MISSILE_ROCKET { radius_attack(mut g, x, y, z, 128.0, owner) }
+    if kind == MISSILE_BFG && owner == TARGET_PLAYER { bfg_rays(mut g, g.actors[index].angle) }
+}
+
+/// The BFG's second blow: forty rays from the player, across their view.
+fn bfg_rays(mut g: Game, angle: f64) {
+    let p = g.player
+    for k in 0u64..40 {
+        let a = angle - 0.7854 + k.to_f64() * 0.0393
+        let (dy, dx) = std.f64.sin_cos(a)
+        let best: f64 = 1024.0
+        let hit: i64 = -1
+        for i in 0..g.actors.len() {
+            let t = g.actors[i]
+            if !is_target(t) { continue }
+            let along = ray_hits(p.x, p.y, dx, dy, t.x, t.y, t.radius)
+            if along < 0.0 || along >= best { continue }
+            if sight(g.level, p.x, p.y, p.z + 36.0, t.x, t.y, t.z, t.z + t.height).is_none() { continue }
+            best = along
+            hit = i.to_i64()
+        }
+        if hit < 0 { continue }
+        let damage: i32 = 0
+        for _ in 0u64..15 { damage += 1 + random_below(mut g, 8).to_i32() }
+        let h = hit.to_u64()
+        spawn_effect(mut g, "BFE2", "A8* B8* C8* D8*", g.actors[h].x, g.actors[h].y, g.actors[h].z + g.actors[h].height / 4.0)
+        damage_actor(mut g, h, damage, TARGET_PLAYER)
+    }
+}
+
+/// Everything close to a blast takes damage.
+pub fn radius_attack(mut g: Game, x: f64, y: f64, z: f64, power: f64, source: i64) {
+    let pd = std.f64.max(std.f64.max(std.f64.abs(g.player.x - x), std.f64.abs(g.player.y - y)) - PLAYER_RADIUS, 0.0)
+    if pd < power && sight(g.level, x, y, z + 8.0, g.player.x, g.player.y, g.player.z, g.player.z + PLAYER_HEIGHT).is_some() {
+        hurt_player(mut g, (power - pd).to_i32())
+        let away = std.f64.atan2(g.player.y - y, g.player.x - x)
+        g.player.vx = g.player.vx + std.f64.cos(away) * (power - pd) / 8.0
+        g.player.vy = g.player.vy + std.f64.sin(away) * (power - pd) / 8.0
+    }
+    for i in 0..g.actors.len() {
+        let a = g.actors[i]
+        // the two big ones stand in fire
+        if !is_target(a) || a.kind == 7 || a.kind == 16 { continue }
+        let d = std.f64.max(std.f64.max(std.f64.abs(a.x - x), std.f64.abs(a.y - y)) - a.radius, 0.0)
+        if d >= power { continue }
+        if sight(g.level, x, y, z + 8.0, a.x, a.y, a.z, a.z + a.height).is_none() { continue }
+        damage_actor(mut g, i, (power - d).to_i32(), source)
+    }
+}
+
+/// The pain elemental throws out a lost soul.
+fn spawn_lost_soul(mut g: Game, index: u64, angle: f64) {
+    if count_kind(g, 3006) > 20 { return }
+    let reach = g.actors[index].radius + 24.0
+    let x = g.actors[index].x + std.f64.cos(angle) * reach
+    let y = g.actors[index].y + std.f64.sin(angle) * reach
+    let z = g.actors[index].z + 8.0
+    // not through a wall
+    let (wall, _) = cast_ray(g.level, g.actors[index].x, g.actors[index].y, std.f64.cos(angle), std.f64.sin(angle), reach + 16.0)
+    if wall < reach + 16.0 { return }
+    let a = make_monster(3006, x, y, z)
+    a.angle = angle
+    a.target = if g.actors[index].target == TARGET_NONE { TARGET_PLAYER } else { g.actors[index].target }
+    a.ai = AI_CHASE
+    a.state = ACTOR_AWAKE
+    g.actors.push(a)
+    g.kills_total = g.kills_total + 1
+}

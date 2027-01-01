@@ -1,0 +1,829 @@
+namespace blood_doom
+
+// What the map's lines do: doors, lifts, floors, ceilings, stairs, crushers,
+// lights, teleporters and exits. A line says what sets it off and what it
+// does, and its tag says which sectors it does it to.
+
+/// What sets a line off.
+pub const BY_USE: u8 = 1
+pub const BY_WALK: u8 = 2
+pub const BY_SHOT: u8 = 3
+/// Used by hand, and it moves the sector behind the line, not a tagged one.
+pub const BY_HAND: u8 = 4
+
+/// What a line does.
+@derive(Copy, Eq)
+pub enum Deed {
+    Nothing
+    DoorRaise
+    DoorOpen
+    DoorClose
+    DoorCloseAWhile
+    Lift
+    Perpetual
+    PerpetualStop
+    FloorToLowest
+    FloorToHighest
+    FloorToHighestPlus
+    FloorToNext
+    FloorToCeiling
+    FloorToCeilingCrush
+    FloorByTexture
+    FloorBy(i32)
+    CeilingToFloor
+    CeilingAboveFloor
+    CeilingToHighest
+    Crusher
+    CrusherStop
+    Stairs(i32)
+    LightTo(i32)
+    LightBrightest
+    LightDarkest
+    LightStrobe
+    Teleport
+    TeleportMonster
+    Exit
+    SecretExit
+}
+
+/// A line special.
+@derive(Copy)
+pub struct LineRule {
+    pub by: u8
+    pub again: bool
+    pub deed: Deed
+    /// Map units a second.
+    pub speed: f64
+    /// Whether the floor takes on its neighbour's look.
+    pub change: bool
+}
+
+/// Something that moves: a floor or a ceiling on its way to a height.
+@derive(Copy)
+pub struct Mover {
+    pub sector: u32
+    pub ceiling: bool
+    pub target: f64
+    /// Where it goes after it has waited, when `returns` is set.
+    pub home: f64
+    pub returns: bool
+    /// Whether it goes up and down for ever.
+    pub forever: bool
+    pub speed: f64
+    pub wait: f64
+    pub waiting: f64
+    pub crush: bool
+    pub done: bool
+    /// The flat and the special the floor takes on when it arrives.
+    pub new_flat: u32
+    pub new_special: i32
+    pub paused: bool
+    /// What it sounds like.
+    pub noise: u8
+}
+
+/// A light that is not steady.
+@derive(Copy)
+pub struct Blinker {
+    pub sector: u32
+    pub kind: u16
+    pub low: i32
+    pub high: i32
+    pub left: i32
+    pub up: bool
+}
+
+/// A switch that will flip back.
+@derive(Copy)
+pub struct Pressed {
+    pub side: u32
+    pub left: f64
+    /// Where it is, to hear it from.
+    pub x: f64
+    pub y: f64
+}
+
+fn rule(by: u8, again: bool, deed: Deed, tic_speed: f64) -> LineRule {
+    LineRule { by: by, again: again, deed: deed, speed: tic_speed * TICS_PER_SEC, change: false }
+}
+
+/// What a line special means.
+pub fn line_rule(special: u16) -> LineRule {
+    match special {
+        // doors worked by hand
+        1 | 26 | 27 | 28 => rule(BY_HAND, true, .DoorRaise, 2.0)
+        31 | 32 | 33 | 34 => rule(BY_HAND, false, .DoorOpen, 2.0)
+        117 => rule(BY_HAND, true, .DoorRaise, 8.0)
+        118 => rule(BY_HAND, false, .DoorOpen, 8.0)
+        // doors worked from elsewhere
+        29 => rule(BY_USE, false, .DoorRaise, 2.0)
+        63 => rule(BY_USE, true, .DoorRaise, 2.0)
+        4 => rule(BY_WALK, false, .DoorRaise, 2.0)
+        90 => rule(BY_WALK, true, .DoorRaise, 2.0)
+        103 => rule(BY_USE, false, .DoorOpen, 2.0)
+        61 => rule(BY_USE, true, .DoorOpen, 2.0)
+        2 => rule(BY_WALK, false, .DoorOpen, 2.0)
+        86 => rule(BY_WALK, true, .DoorOpen, 2.0)
+        46 => rule(BY_SHOT, true, .DoorOpen, 2.0)
+        50 => rule(BY_USE, false, .DoorClose, 2.0)
+        42 => rule(BY_USE, true, .DoorClose, 2.0)
+        3 => rule(BY_WALK, false, .DoorClose, 2.0)
+        75 => rule(BY_WALK, true, .DoorClose, 2.0)
+        16 => rule(BY_WALK, false, .DoorCloseAWhile, 2.0)
+        76 => rule(BY_WALK, true, .DoorCloseAWhile, 2.0)
+        111 => rule(BY_USE, false, .DoorRaise, 8.0)
+        114 => rule(BY_USE, true, .DoorRaise, 8.0)
+        108 => rule(BY_WALK, false, .DoorRaise, 8.0)
+        105 => rule(BY_WALK, true, .DoorRaise, 8.0)
+        112 | 133 | 135 | 137 => rule(BY_USE, false, .DoorOpen, 8.0)
+        115 | 99 | 134 | 136 => rule(BY_USE, true, .DoorOpen, 8.0)
+        109 => rule(BY_WALK, false, .DoorOpen, 8.0)
+        106 => rule(BY_WALK, true, .DoorOpen, 8.0)
+        113 => rule(BY_USE, false, .DoorClose, 8.0)
+        116 => rule(BY_USE, true, .DoorClose, 8.0)
+        110 => rule(BY_WALK, false, .DoorClose, 8.0)
+        107 => rule(BY_WALK, true, .DoorClose, 8.0)
+        // lifts
+        21 => rule(BY_USE, false, .Lift, 4.0)
+        62 => rule(BY_USE, true, .Lift, 4.0)
+        10 => rule(BY_WALK, false, .Lift, 4.0)
+        88 => rule(BY_WALK, true, .Lift, 4.0)
+        122 => rule(BY_USE, false, .Lift, 8.0)
+        123 => rule(BY_USE, true, .Lift, 8.0)
+        121 => rule(BY_WALK, false, .Lift, 8.0)
+        120 => rule(BY_WALK, true, .Lift, 8.0)
+        53 => rule(BY_WALK, false, .Perpetual, 1.0)
+        87 => rule(BY_WALK, true, .Perpetual, 1.0)
+        54 => rule(BY_WALK, false, .PerpetualStop, 0.0)
+        89 => rule(BY_WALK, true, .PerpetualStop, 0.0)
+        // floors going down
+        23 => rule(BY_USE, false, .FloorToLowest, 1.0)
+        60 => rule(BY_USE, true, .FloorToLowest, 1.0)
+        38 => rule(BY_WALK, false, .FloorToLowest, 1.0)
+        82 => rule(BY_WALK, true, .FloorToLowest, 1.0)
+        37 => LineRule { change: true, ..rule(BY_WALK, false, .FloorToLowest, 1.0) }
+        84 => LineRule { change: true, ..rule(BY_WALK, true, .FloorToLowest, 1.0) }
+        102 => rule(BY_USE, false, .FloorToHighest, 1.0)
+        45 => rule(BY_USE, true, .FloorToHighest, 1.0)
+        19 => rule(BY_WALK, false, .FloorToHighest, 1.0)
+        83 => rule(BY_WALK, true, .FloorToHighest, 1.0)
+        71 => rule(BY_USE, false, .FloorToHighestPlus, 4.0)
+        70 => rule(BY_USE, true, .FloorToHighestPlus, 4.0)
+        36 => rule(BY_WALK, false, .FloorToHighestPlus, 4.0)
+        98 => rule(BY_WALK, true, .FloorToHighestPlus, 4.0)
+        // floors going up
+        101 => rule(BY_USE, false, .FloorToCeiling, 1.0)
+        64 => rule(BY_USE, true, .FloorToCeiling, 1.0)
+        5 => rule(BY_WALK, false, .FloorToCeiling, 1.0)
+        91 => rule(BY_WALK, true, .FloorToCeiling, 1.0)
+        24 => rule(BY_SHOT, false, .FloorToCeiling, 1.0)
+        55 => rule(BY_USE, false, .FloorToCeilingCrush, 1.0)
+        65 => rule(BY_USE, true, .FloorToCeilingCrush, 1.0)
+        56 => rule(BY_WALK, false, .FloorToCeilingCrush, 1.0)
+        94 => rule(BY_WALK, true, .FloorToCeilingCrush, 1.0)
+        18 => rule(BY_USE, false, .FloorToNext, 1.0)
+        69 => rule(BY_USE, true, .FloorToNext, 1.0)
+        119 => rule(BY_WALK, false, .FloorToNext, 1.0)
+        128 => rule(BY_WALK, true, .FloorToNext, 1.0)
+        131 => rule(BY_USE, false, .FloorToNext, 4.0)
+        132 => rule(BY_USE, true, .FloorToNext, 4.0)
+        130 => rule(BY_WALK, false, .FloorToNext, 4.0)
+        129 => rule(BY_WALK, true, .FloorToNext, 4.0)
+        20 => LineRule { change: true, ..rule(BY_USE, false, .FloorToNext, 0.5) }
+        68 => LineRule { change: true, ..rule(BY_USE, true, .FloorToNext, 0.5) }
+        22 => LineRule { change: true, ..rule(BY_WALK, false, .FloorToNext, 0.5) }
+        95 => LineRule { change: true, ..rule(BY_WALK, true, .FloorToNext, 0.5) }
+        47 => LineRule { change: true, ..rule(BY_SHOT, false, .FloorToNext, 0.5) }
+        58 => rule(BY_WALK, false, .FloorBy(24), 1.0)
+        92 => rule(BY_WALK, true, .FloorBy(24), 1.0)
+        59 => LineRule { change: true, ..rule(BY_WALK, false, .FloorBy(24), 1.0) }
+        93 => LineRule { change: true, ..rule(BY_WALK, true, .FloorBy(24), 1.0) }
+        15 => LineRule { change: true, ..rule(BY_USE, false, .FloorBy(24), 0.5) }
+        66 => LineRule { change: true, ..rule(BY_USE, true, .FloorBy(24), 0.5) }
+        14 => LineRule { change: true, ..rule(BY_USE, false, .FloorBy(32), 0.5) }
+        67 => LineRule { change: true, ..rule(BY_USE, true, .FloorBy(32), 0.5) }
+        140 => rule(BY_USE, false, .FloorBy(512), 1.0)
+        30 => rule(BY_WALK, false, .FloorByTexture, 1.0)
+        96 => rule(BY_WALK, true, .FloorByTexture, 1.0)
+        7 => rule(BY_USE, false, .Stairs(8), 0.25)
+        8 => rule(BY_WALK, false, .Stairs(8), 0.25)
+        127 => rule(BY_USE, false, .Stairs(16), 4.0)
+        100 => rule(BY_WALK, false, .Stairs(16), 4.0)
+        // ceilings
+        41 => rule(BY_USE, false, .CeilingToFloor, 1.0)
+        43 => rule(BY_USE, true, .CeilingToFloor, 1.0)
+        44 => rule(BY_WALK, false, .CeilingAboveFloor, 1.0)
+        72 => rule(BY_WALK, true, .CeilingAboveFloor, 1.0)
+        40 => rule(BY_WALK, false, .CeilingToHighest, 1.0)
+        49 => rule(BY_USE, false, .Crusher, 1.0)
+        25 | 141 => rule(BY_WALK, false, .Crusher, 1.0)
+        73 => rule(BY_WALK, true, .Crusher, 1.0)
+        6 => rule(BY_WALK, false, .Crusher, 2.0)
+        77 => rule(BY_WALK, true, .Crusher, 2.0)
+        57 => rule(BY_WALK, false, .CrusherStop, 0.0)
+        74 => rule(BY_WALK, true, .CrusherStop, 0.0)
+        // lights
+        12 => rule(BY_WALK, false, .LightBrightest, 0.0)
+        80 => rule(BY_WALK, true, .LightBrightest, 0.0)
+        13 => rule(BY_WALK, false, .LightTo(255), 0.0)
+        81 => rule(BY_WALK, true, .LightTo(255), 0.0)
+        138 => rule(BY_USE, true, .LightTo(255), 0.0)
+        35 => rule(BY_WALK, false, .LightTo(35), 0.0)
+        79 => rule(BY_WALK, true, .LightTo(35), 0.0)
+        139 => rule(BY_USE, true, .LightTo(35), 0.0)
+        104 => rule(BY_WALK, false, .LightDarkest, 0.0)
+        17 => rule(BY_WALK, false, .LightStrobe, 0.0)
+        // ways out
+        39 => rule(BY_WALK, false, .Teleport, 0.0)
+        97 => rule(BY_WALK, true, .Teleport, 0.0)
+        125 => rule(BY_WALK, false, .TeleportMonster, 0.0)
+        126 => rule(BY_WALK, true, .TeleportMonster, 0.0)
+        11 => rule(BY_USE, false, .Exit, 0.0)
+        52 => rule(BY_WALK, false, .Exit, 0.0)
+        51 => rule(BY_USE, false, .SecretExit, 0.0)
+        124 => rule(BY_WALK, false, .SecretExit, 0.0)
+        _ => rule(0, false, .Nothing, 0.0)
+    }
+}
+
+/// Whether a linedef special is a door the player opens by hand or switch.
+pub fn is_door(special: u16) -> bool {
+    let r = line_rule(special)
+    if r.by != BY_HAND && r.by != BY_USE { return false }
+    r.deed is .DoorRaise | .DoorOpen
+}
+
+/// The keys that open a door, as bits, or 0 when it is not locked.
+pub fn door_key(special: u16) -> u32 {
+    match special {
+        26 | 32 | 99 | 133 => KEY_BLUE | KEY_BLUE_SKULL
+        27 | 34 | 136 | 137 => KEY_YELLOW | KEY_YELLOW_SKULL
+        28 | 33 | 134 | 135 => KEY_RED | KEY_RED_SKULL
+        _ => 0
+    }
+}
+
+/// The name of the key a door needs.
+fn key_name(bits: u32) -> str {
+    if bits & KEY_BLUE != 0 { return "blue" }
+    if bits & KEY_YELLOW != 0 { return "yellow" }
+    "red"
+}
+
+/// The sectors a tag names.
+fn tagged(l: Level, tag: u16) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    for i in 0..l.sectors.len() {
+        if l.sectors[i].tag == tag { out.push(i.to_u32()) }
+    }
+    out
+}
+
+/// The sectors that share a line with one.
+pub fn neighbours(l: Level, sector: u32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    for li in l.sector_lines[sector.to_u64()] {
+        let ld = l.lines[li.to_u64()]
+        if ld.back_sector < 0 { continue }
+        let other = if ld.front_sector == sector.to_i32() { ld.back_sector } else { ld.front_sector }
+        if other != sector.to_i32() { out.push(other.to_u32()) }
+    }
+    out
+}
+
+/// The lowest floor around a sector, its own included.
+fn lowest_floor(l: Level, s: u32) -> f64 {
+    let h = l.sectors[s.to_u64()].floor_h
+    for n in neighbours(l, s) { h = std.f64.min(h, l.sectors[n.to_u64()].floor_h) }
+    h
+}
+
+/// The highest floor around a sector.
+fn highest_floor(l: Level, s: u32) -> f64 {
+    let h: f64 = -32000.0
+    for n in neighbours(l, s) { h = std.f64.max(h, l.sectors[n.to_u64()].floor_h) }
+    if h < -31999.0 { l.sectors[s.to_u64()].floor_h } else { h }
+}
+
+/// The next floor up from a sector's own.
+fn next_floor(l: Level, s: u32) -> f64 {
+    let own = l.sectors[s.to_u64()].floor_h
+    let h: f64 = 32000.0
+    for n in neighbours(l, s) {
+        let f = l.sectors[n.to_u64()].floor_h
+        if f > own && f < h { h = f }
+    }
+    if h > 31999.0 { own } else { h }
+}
+
+/// The lowest ceiling around a sector.
+fn lowest_ceiling(l: Level, s: u32) -> f64 {
+    let h: f64 = 32000.0
+    for n in neighbours(l, s) { h = std.f64.min(h, l.sectors[n.to_u64()].ceil_h) }
+    if h > 31999.0 { l.sectors[s.to_u64()].ceil_h } else { h }
+}
+
+/// The highest ceiling around a sector.
+fn highest_ceiling(l: Level, s: u32) -> f64 {
+    let h: f64 = -32000.0
+    for n in neighbours(l, s) { h = std.f64.max(h, l.sectors[n.to_u64()].ceil_h) }
+    if h < -31999.0 { l.sectors[s.to_u64()].ceil_h } else { h }
+}
+
+/// A mover on its way to a height, once.
+fn plain_mover(sector: u32, ceiling: bool, target: f64, speed: f64) -> Mover {
+    Mover {
+        sector: sector, ceiling: ceiling, target: target, home: target, returns: false, forever: false
+        speed: speed, wait: 0.0, waiting: 0.0, crush: false, done: false, new_flat: NO_ID, new_special: -1, paused: false, noise: MOVES_LIKE_FLOOR
+    }
+}
+
+/// The mover that has hold of a sector, if any.
+fn mover_of(g: Game, sector: u32) -> Option<u64> {
+    for i in 0..g.movers.len() {
+        if g.movers[i].sector == sector && !g.movers[i].done { return .Some(i) }
+    }
+    .None
+}
+
+/// Start a door, or turn round one that is already moving.
+fn start_door(mut g: Game, sector: u32, deed: Deed, speed: f64, by_hand: bool) -> bool {
+    let shut = g.level.sectors[sector.to_u64()].floor_h
+    let open = lowest_ceiling(g.level, sector) - 4.0
+    if mover_of(g, sector) is .Some(i) {
+        if !by_hand || !g.movers[i].ceiling || !(deed is .DoorRaise) { return false }
+        // a door being used again goes the other way
+        if g.movers[i].target > shut {
+            g.movers[i].target = shut
+            g.movers[i].returns = false
+            g.movers[i].waiting = 0.0
+        } else {
+            g.movers[i].target = open
+            g.movers[i].home = shut
+            g.movers[i].returns = true
+        }
+        mover_starts(mut g, i)
+        return true
+    }
+    let m = plain_mover(sector, true, open, speed)
+    m.noise = if speed > 200.0 { MOVES_LIKE_FAST_DOOR } else { MOVES_LIKE_DOOR }
+    match deed {
+        .DoorRaise => { m.home = shut; m.returns = true; m.wait = 150.0 / TICS_PER_SEC }
+        .DoorClose => m.target = shut
+        .DoorCloseAWhile => { m.target = shut; m.home = g.level.sectors[sector.to_u64()].ceil_h; m.returns = true; m.wait = 30.0 }
+        _ => {}
+    }
+    g.movers.push(m)
+    mover_starts(mut g, g.movers.len() - 1)
+    true
+}
+
+/// Do a line's deed to one sector. Says whether anything happened.
+fn start_sector(mut g: Game, r: LineRule, line: u32, s: u32) -> bool {
+    let si = s.to_u64()
+    let floor = g.level.sectors[si].floor_h
+    let ceil = g.level.sectors[si].ceil_h
+    match r.deed {
+        .DoorRaise | .DoorOpen | .DoorClose | .DoorCloseAWhile => return start_door(mut g, s, r.deed, r.speed, false)
+        .LightTo(v) => { g.level.sectors[si].light = v; return true }
+        .LightBrightest => {
+            let best: i32 = 0
+            for n in neighbours(g.level, s) { best = std.num.max(best, g.level.sectors[n.to_u64()].light) }
+            g.level.sectors[si].light = best
+            return true
+        }
+        .LightDarkest => {
+            let low = g.level.sectors[si].light
+            for n in neighbours(g.level, s) { low = std.num.min(low, g.level.sectors[n.to_u64()].light) }
+            g.level.sectors[si].light = low
+            return true
+        }
+        .LightStrobe => { add_blinker(mut g, s, 3); return true }
+        .PerpetualStop | .CrusherStop => {
+            for i in 0..g.movers.len() {
+                if g.movers[i].sector == s && g.movers[i].forever { g.movers[i].paused = true }
+            }
+            return true
+        }
+        _ => {}
+    }
+    if mover_of(g, s) is .Some(i) {
+        // a stopped crusher or platform starts again
+        if g.movers[i].paused && (r.deed is .Crusher | .Perpetual) { g.movers[i].paused = false; return true }
+        return false
+    }
+    let m = plain_mover(s, false, floor, r.speed)
+    match r.deed {
+        .Lift => { m.target = lowest_floor(g.level, s); m.home = floor; m.returns = true; m.wait = 3.0; m.noise = MOVES_LIKE_LIFT }
+        .Perpetual => {
+            m.target = lowest_floor(g.level, s)
+            m.home = std.f64.max(highest_floor(g.level, s), floor)
+            m.returns = true
+            m.forever = true
+            m.wait = 3.0
+            m.noise = MOVES_LIKE_LIFT
+        }
+        .FloorToLowest => m.target = lowest_floor(g.level, s)
+        .FloorToHighest => m.target = highest_floor(g.level, s)
+        .FloorToHighestPlus => {
+            let h = highest_floor(g.level, s)
+            m.target = if h != floor { h + 8.0 } else { h }
+        }
+        .FloorToNext => m.target = next_floor(g.level, s)
+        .FloorToCeiling => m.target = std.f64.min(lowest_ceiling(g.level, s), ceil)
+        .FloorToCeilingCrush => { m.target = std.f64.min(lowest_ceiling(g.level, s), ceil) - 8.0; m.crush = true }
+        .FloorBy(n) => m.target = floor + n.to_f64()
+        .FloorByTexture => m.target = floor + shortest_lower(g.level, s)
+        .CeilingToFloor => { m.ceiling = true; m.target = floor }
+        .CeilingAboveFloor => { m.ceiling = true; m.target = floor + 8.0 }
+        .CeilingToHighest => { m.ceiling = true; m.target = highest_ceiling(g.level, s) }
+        .Crusher => { m.ceiling = true; m.target = floor + 8.0; m.home = ceil; m.returns = true; m.forever = true; m.crush = true }
+        _ => return false
+    }
+    if r.change {
+        // going up the floor looks like the line's own side, going down like
+        // the sector it comes level with
+        let model = g.level.lines[line.to_u64()].front_sector.to_u32()
+        if r.deed is .FloorToLowest {
+            for n in neighbours(g.level, s) {
+                if g.level.sectors[n.to_u64()].floor_h == m.target { model = n }
+            }
+            m.new_flat = g.level.sectors[model.to_u64()].floor_id
+            m.new_special = g.level.sectors[model.to_u64()].special.to_i32()
+        } else {
+            g.level.sectors[si].floor_id = g.level.sectors[model.to_u64()].floor_id
+            g.level.sectors[si].special = 0
+        }
+    }
+    g.movers.push(m)
+    mover_starts(mut g, g.movers.len() - 1)
+    true
+}
+
+/// The height of the shortest lower texture around a sector.
+fn shortest_lower(l: Level, s: u32) -> f64 {
+    let best: f64 = 32000.0
+    for li in l.sector_lines[s.to_u64()] {
+        let ld = l.lines[li.to_u64()]
+        for side in [ld.front, ld.back] {
+            if side < 0 { continue }
+            let id = l.sides[side.to_u64()].lower_id
+            if id == NO_ID || id.to_u64() >= l.texture_heights.len() { continue }
+            best = std.f64.min(best, l.texture_heights[id.to_u64()])
+        }
+    }
+    if best > 31999.0 { 0.0 } else { best }
+}
+
+/// Raise a flight of stairs: each step is the next sector with the same floor.
+fn start_stairs(mut g: Game, first: u32, rise: i32, speed: f64) -> bool {
+    if mover_of(g, first).is_some() { return false }
+    let flat = g.level.sectors[first.to_u64()].floor_id
+    let height = g.level.sectors[first.to_u64()].floor_h
+    let at = first
+    loop {
+        height += rise.to_f64()
+        g.movers.push(plain_mover(at, false, height, speed))
+        let next = NO_ID
+        for li in g.level.sector_lines[at.to_u64()] {
+            let ld = g.level.lines[li.to_u64()]
+            if ld.back_sector < 0 || ld.front_sector != at.to_i32() { continue }
+            let other = ld.back_sector.to_u32()
+            if g.level.sectors[other.to_u64()].floor_id != flat { continue }
+            if mover_of(g, other).is_some() { continue }
+            next = other
+            break
+        }
+        if next == NO_ID { break }
+        at = next
+    }
+    true
+}
+
+/// Do what a line does. `who` is the actor that set it off, or TARGET_PLAYER.
+pub fn run_line(mut g: Game, line: u32, who: i64) -> bool {
+    let ld = g.level.lines[line.to_u64()]
+    let r = line_rule(ld.special)
+    let did = false
+    match r.deed {
+        .Nothing => return false
+        .Exit => { g.finished = true; did = true }
+        .SecretExit => { g.finished = true; g.secret_exit = true; did = true }
+        .Teleport | .TeleportMonster => {
+            if who == TARGET_PLAYER && (r.deed is .TeleportMonster) { return false }
+            did = teleport(mut g, ld.tag, who)
+        }
+        .Stairs(rise) => {
+            for s in tagged(g.level, ld.tag) { if start_stairs(mut g, s, rise, r.speed) { did = true } }
+        }
+        _ => {
+            if r.by == BY_HAND {
+                if ld.back_sector < 0 { return false }
+                did = start_door(mut g, ld.back_sector.to_u32(), r.deed, r.speed, true)
+            } else {
+                for s in tagged(g.level, ld.tag) { if start_sector(mut g, r, line, s) { did = true } }
+            }
+        }
+    }
+    if did && !r.again { g.level.lines[line.to_u64()].special = 0 }
+    did
+}
+
+/// Do a deed to every sector with a tag, with no line behind it.
+pub fn run_tag(mut g: Game, tag: u16, deed: Deed) {
+    for s in tagged(g.level, tag) { let _ = start_sector(mut g, rule(BY_WALK, false, deed, 1.0), 0, s) }
+}
+
+/// Send a thing to the landing with a tag.
+fn teleport(mut g: Game, tag: u16, who: i64) -> bool {
+    let tx: f64 = 0.0
+    let ty: f64 = 0.0
+    let ta: f64 = 0.0
+    let found = false
+    for t in g.level.things {
+        if t.kind != 14 { continue }
+        if g.level.sectors[sector_under(g.level, t.x, t.y).to_u64()].tag != tag { continue }
+        tx = t.x
+        ty = t.y
+        ta = t.angle * std.f64.PI / 180.0
+        found = true
+        break
+    }
+    if !found { return false }
+    let floor = g.level.sectors[sector_under(g.level, tx, ty).to_u64()].floor_h
+    let (ox, oy, oz) = if who == TARGET_PLAYER { (g.player.x, g.player.y, g.player.z) } else { (g.actors[who.to_u64()].x, g.actors[who.to_u64()].y, g.actors[who.to_u64()].z) }
+    if who == TARGET_PLAYER {
+        // whatever stands on the landing does not survive it
+        for i in 0..g.actors.len() {
+            if !is_monster(g.actors[i].kind) || g.actors[i].state == ACTOR_DEAD { continue }
+            let reach = g.actors[i].radius + PLAYER_RADIUS
+            if std.f64.abs(g.actors[i].x - tx) < reach && std.f64.abs(g.actors[i].y - ty) < reach { damage_actor(mut g, i, 10000, TARGET_PLAYER) }
+        }
+        g.player.x = tx
+        g.player.y = ty
+        g.player.z = floor
+        g.player.angle = ta
+        g.player.vx = 0.0
+        g.player.vy = 0.0
+        g.player.vz = 0.0
+        g.player.step_off = 0.0
+        g.player.frozen = 0.5
+    } else {
+        let i = who.to_u64()
+        if blocked_by_thing(g, tx, ty, floor, g.actors[i].radius, g.actors[i].height, who) { return false }
+        g.actors[i].x = tx
+        g.actors[i].y = ty
+        g.actors[i].z = floor
+        g.actors[i].angle = ta
+    }
+    spawn_effect(mut g, "TFOG", "A6* B6* C6* D6* E6* F6* G6* H6* I6* J6*", ox, oy, oz)
+    noise_at(mut g, "TELEPT", ox, oy)
+    noise_at(mut g, "TELEPT", tx, ty)
+    spawn_effect(mut g, "TFOG", "A6* B6* C6* D6* E6* F6* G6* H6* I6* J6*", tx + std.f64.cos(ta) * 20.0, ty + std.f64.sin(ta) * 20.0, floor)
+    true
+}
+
+/// Flip a switch's texture to its other face.
+fn flip_switch(mut g: Game, side: u32) -> bool {
+    let i = side.to_u64()
+    for p in 0..g.level.switches.len() {
+        let (off, on) = g.level.switches[p]
+        for (was, now) in [(off, on), (on, off)] {
+            if g.level.sides[i].upper_id == was { g.level.sides[i].upper_id = now; return true }
+            if g.level.sides[i].middle_id == was { g.level.sides[i].middle_id = now; return true }
+            if g.level.sides[i].lower_id == was { g.level.sides[i].lower_id = now; return true }
+        }
+    }
+    false
+}
+
+/// Press or shoot a line: check its key, run it and flip its switch.
+pub fn press_line(mut g: Game, line: u32) {
+    let ld = g.level.lines[line.to_u64()]
+    let need = door_key(ld.special)
+    if need != 0 && g.player.keys & need == 0 {
+        player_noise(mut g, "OOF")
+        say(mut g, "You need a ${key_name(need)} key to open this door")
+        return
+    }
+    let r = line_rule(ld.special)
+    if !run_line(mut g, line, TARGET_PLAYER) { return }
+    if r.by == BY_HAND || ld.front < 0 { return }
+    if !flip_switch(mut g, ld.front.to_u32()) { return }
+    let x = (ld.min_x + ld.max_x) / 2.0
+    let y = (ld.min_y + ld.max_y) / 2.0
+    noise_at(mut g, if r.deed is .Exit | .SecretExit { "SWTCHX" } else { "SWTCHN" }, x, y)
+    if r.again { g.pressed.push(Pressed { side: ld.front.to_u32(), left: 1.0, x: x, y: y }) }
+}
+
+/// Use whatever the player is facing: the nearest line in reach that does
+/// something, unless a wall comes first.
+pub fn use_thing(mut g: Game) {
+    let p = g.player
+    let dx = std.f64.cos(p.angle)
+    let dy = std.f64.sin(p.angle)
+    let past: f64 = 0.0
+    loop {
+        let best: f64 = 64.0
+        let hit = NO_ID
+        for i in 0..g.level.lines.len() {
+            let t = cross_at(g.level, g.level.lines[i], p.x, p.y, dx, dy)
+            if t > past && t < best { best = t; hit = i.to_u32() }
+        }
+        if hit == NO_ID { return }
+        past = best
+        let ld = g.level.lines[hit.to_u64()]
+        let r = line_rule(ld.special)
+        if (r.by == BY_USE || r.by == BY_HAND) && on_front(g.level, hit, p.x, p.y) {
+            press_line(mut g, hit)
+            return
+        }
+        if ld.back_sector < 0 { player_noise(mut g, "NOWAY"); return }
+        let f = g.level.sectors[ld.front_sector.to_u64()]
+        let b = g.level.sectors[ld.back_sector.to_u64()]
+        if std.f64.min(f.ceil_h, b.ceil_h) <= std.f64.max(f.floor_h, b.floor_h) { player_noise(mut g, "NOWAY"); return }
+    }
+}
+
+/// Set off the lines a thing has just stepped over.
+pub fn cross_lines(mut g: Game, ox: f64, oy: f64, nx: f64, ny: f64, who: i64) {
+    for k in 0..g.level.walk_lines.len() {
+        let i = g.level.walk_lines[k]
+        let ld = g.level.lines[i.to_u64()]
+        let r = line_rule(ld.special)
+        if r.by != BY_WALK { continue }
+        if who != TARGET_PLAYER && !(r.deed is .Teleport | .TeleportMonster | .Lift) && ld.special != 4 { continue }
+        let lx = nx - ox
+        let ly = ny - oy
+        let len = std.f64.hypot(lx, ly)
+        if len < 0.0001 { continue }
+        let t = cross_at(g.level, ld, ox, oy, lx / len, ly / len)
+        if t < 0.0 || t > len { continue }
+        // a teleporter only works from its front, so you can walk out of it
+        if (r.deed is .Teleport | .TeleportMonster) && !on_front(g.level, i, ox, oy) { continue }
+        if run_line(mut g, i, who) && (r.deed is .Teleport | .TeleportMonster) { return }
+    }
+}
+
+/// Whether anything that cannot be squeezed is caught in a sector, and, when
+/// it crushes, hurt whatever is.
+fn caught(mut g: Game, sector: u32, crush: bool, dt: f64) -> bool {
+    let l: [f64; 4] = g.level.sector_boxes[sector.to_u64()]
+    let found = false
+    g.crush_clock = g.crush_clock + dt
+    let bite = crush && g.crush_clock >= 4.0 / TICS_PER_SEC
+    if bite { g.crush_clock = 0.0 }
+    let p = g.player
+    if p.health > 0 && p.x + 16.0 > l[0] && p.x - 16.0 < l[1] && p.y + 16.0 > l[2] && p.y - 16.0 < l[3] {
+        let s = feel(g.level, p.x, p.y, PLAYER_RADIUS, false)
+        if s.ceil - std.f64.max(s.floor, if crush { s.floor } else { p.z }) < PLAYER_HEIGHT && in_reach(g.level, sector, p.x, p.y, PLAYER_RADIUS) {
+            found = true
+            if bite { hurt_player(mut g, 10) }
+        }
+    }
+    for i in 0..g.actors.len() {
+        if g.actors[i].gone || g.actors[i].state == ACTOR_DEAD || !is_monster(g.actors[i].kind) { continue }
+        let x = g.actors[i].x
+        let y = g.actors[i].y
+        let r = g.actors[i].radius
+        if x + r <= l[0] || x - r >= l[1] || y + r <= l[2] || y - r >= l[3] { continue }
+        let s = feel(g.level, x, y, r, false)
+        if s.ceil - s.floor >= g.actors[i].height || !in_reach(g.level, sector, x, y, r) { continue }
+        found = true
+        if bite { damage_actor(mut g, i, 10, TARGET_NONE) }
+    }
+    found
+}
+
+/// Whether a box around a point touches a sector.
+fn in_reach(l: Level, sector: u32, x: f64, y: f64, r: f64) -> bool {
+    if sector_under(l, x, y) == sector { return true }
+    for li in l.sector_lines[sector.to_u64()] {
+        if box_on_line(l, l.lines[li.to_u64()], x, y, r) { return true }
+    }
+    false
+}
+
+/// Keep what stands or hangs in a sector on its moving floor or ceiling.
+fn carry(mut g: Game, sector: u32, ceiling: bool) {
+    let b: [f64; 4] = g.level.sector_boxes[sector.to_u64()]
+    for i in 0..g.actors.len() {
+        if g.actors[i].gone || g.actors[i].missile != MISSILE_NONE { continue }
+        let x = g.actors[i].x
+        let y = g.actors[i].y
+        let r = g.actors[i].radius
+        if x + r <= b[0] || x - r >= b[1] || y + r <= b[2] || y - r >= b[3] { continue }
+        let s = feel(g.level, x, y, std.f64.min(r, 32.0), false)
+        if g.actors[i].hanging { g.actors[i].z = s.ceil - g.actors[i].height; continue }
+        if ceiling { continue }
+        if !g.actors[i].flying || g.actors[i].z < s.floor { g.actors[i].z = s.floor }
+    }
+}
+
+/// Move the doors, lifts, floors and ceilings.
+pub fn update_movers(mut g: Game, dt: f64) {
+    for i in 0..g.movers.len() {
+        let m = g.movers[i]
+        if m.done || m.paused { continue }
+        if m.waiting > 0.0 {
+            g.movers[i].waiting = m.waiting - dt
+            if m.waiting <= dt { mover_starts(mut g, i) }
+            continue
+        }
+        if m.noise == MOVES_LIKE_FLOOR && g.tic % 8 == 0 { sector_noise(mut g, m.sector, "STNMOV") }
+        let si = m.sector.to_u64()
+        let was = if m.ceiling { g.level.sectors[si].ceil_h } else { g.level.sectors[si].floor_h }
+        let step = m.speed * dt
+        let now = if m.target > was { std.f64.min(was + step, m.target) } else { std.f64.max(was - step, m.target) }
+        let grounded = g.player.z <= feel(g.level, g.player.x, g.player.y, PLAYER_RADIUS, false).floor
+        if m.ceiling { g.level.sectors[si].ceil_h = now } else { g.level.sectors[si].floor_h = now }
+        let squeezes = if m.ceiling { now < was } else { now > was }
+        if squeezes && caught(mut g, m.sector, m.crush, dt) && !m.crush {
+            if m.ceiling { g.level.sectors[si].ceil_h = was } else { g.level.sectors[si].floor_h = was }
+            // a door or a lift that hits someone goes back where it came from
+            if m.ceiling {
+                g.movers[i].target = lowest_ceiling(g.level, m.sector) - 4.0
+                g.movers[i].home = g.level.sectors[si].floor_h
+                g.movers[i].returns = true
+            } else if m.wait > 0.0 {
+                g.movers[i].target = lowest_floor(g.level, m.sector)
+                g.movers[i].home = m.target
+                g.movers[i].returns = true
+            }
+            if g.movers[i].target != m.target { mover_starts(mut g, i) }
+            continue
+        }
+        if grounded && !m.ceiling && in_reach(g.level, m.sector, g.player.x, g.player.y, PLAYER_RADIUS) {
+            g.player.z = feel(g.level, g.player.x, g.player.y, PLAYER_RADIUS, false).floor
+        }
+        carry(mut g, m.sector, m.ceiling)
+        if now != m.target { continue }
+        mover_arrives(mut g, m)
+        if m.new_flat != NO_ID { g.level.sectors[si].floor_id = m.new_flat }
+        if m.new_special >= 0 { g.level.sectors[si].special = m.new_special.to_u16() }
+        if !m.returns { g.movers[i].done = true; continue }
+        g.movers[i].target = m.home
+        g.movers[i].home = m.target
+        g.movers[i].waiting = m.wait
+        if !m.forever { g.movers[i].returns = false }
+    }
+    g.movers.retain { m => !m.done }
+    for i in 0..g.pressed.len() {
+        g.pressed[i].left = g.pressed[i].left - dt
+        if g.pressed[i].left <= 0.0 {
+            let p = g.pressed[i]
+            if flip_switch(mut g, p.side) { noise_at(mut g, "SWTCHN", p.x, p.y) }
+        }
+    }
+    g.pressed.retain { p => p.left > 0.0 }
+}
+
+/// Make a sector's light blink, the way its special says.
+fn add_blinker(mut g: Game, sector: u32, kind: u16) {
+    let high = g.level.sectors[sector.to_u64()].light
+    let low = high
+    for n in neighbours(g.level, sector) { low = std.num.min(low, g.level.sectors[n.to_u64()].light) }
+    if low == high && kind != 8 { low = 0 }
+    g.blinkers.push(Blinker { sector: sector, kind: kind, low: low, high: high, left: 1, up: true })
+}
+
+/// Set up what the sectors' own specials do from the start.
+pub fn start_specials(mut g: Game) {
+    for i in 0..g.level.sectors.len() {
+        let s = i.to_u32()
+        match g.level.sectors[i].special {
+            1 | 2 | 3 | 4 | 8 | 12 | 13 | 17 => add_blinker(mut g, s, g.level.sectors[i].special)
+            9 => g.secrets_total = g.secrets_total + 1
+            10 => g.movers.push(Mover { waiting: 30.0, noise: MOVES_LIKE_DOOR, ..plain_mover(s, true, g.level.sectors[i].floor_h, 70.0) })
+            14 => g.movers.push(Mover { waiting: 300.0, noise: MOVES_LIKE_DOOR, ..plain_mover(s, true, lowest_ceiling(g.level, s) - 4.0, 70.0) })
+            _ => {}
+        }
+    }
+}
+
+/// Blink the lights, one tic.
+pub fn update_lights(mut g: Game) {
+    for i in 0..g.blinkers.len() {
+        let b = g.blinkers[i]
+        let si = b.sector.to_u64()
+        if b.kind == 8 {
+            let v = g.level.sectors[si].light + (if b.up { 8 } else { -8 })
+            if v >= b.high { v = b.high; g.blinkers[i].up = false }
+            if v <= b.low { v = b.low; g.blinkers[i].up = true }
+            g.level.sectors[si].light = v
+            continue
+        }
+        if b.left > 1 { g.blinkers[i].left = b.left - 1; continue }
+        if b.kind == 17 {
+            g.level.sectors[si].light = std.num.max(b.high - random_below(mut g, 4).to_i32() * 16, b.low)
+            g.blinkers[i].left = 4
+            continue
+        }
+        let bright = b.up
+        g.blinkers[i].up = !bright
+        g.level.sectors[si].light = if bright { b.high } else { b.low }
+        g.blinkers[i].left = if b.kind == 1 {
+            if bright { 1 + random_below(mut g, 2).to_i32() * 64 } else { 1 + random_below(mut g, 8).to_i32() }
+        } else if bright { 5 } else if b.kind == 3 || b.kind == 12 { 35 } else { 15 }
+    }
+}

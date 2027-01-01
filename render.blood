@@ -1,0 +1,767 @@
+namespace blood_doom
+
+// The renderer walks the map's BSP tree from the nearest corner to the
+// furthest, as Doom does. Every wall piece (seg) it meets is projected to a
+// run of screen columns, and each column keeps the gap that is still open
+// between the ceiling drawn so far and the floor drawn so far. A solid wall
+// closes its columns; once all of them are closed the walk stops. Sprites and
+// see-through walls come last, from the back to the front, clipped by what
+// each wall piece remembered about its columns.
+
+/// How near a wall can be before it is cut, in map units.
+const NEAR: f64 = 0.5
+
+/// How near a sprite can be before it is dropped, in map units.
+const SPRITE_NEAR: f64 = 4.0
+
+/// How high the status bar is, out of 200 rows.
+pub const BAR_ROWS: u64 = 32
+
+/// What a wall piece hides of the sprites behind it.
+const HIDES_BELOW: u8 = 1
+const HIDES_ABOVE: u8 = 2
+
+/// A viewpoint in the world.
+@derive(Copy)
+pub struct Camera {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    /// Radians, counted from east, counter-clockwise.
+    pub angle: f64
+    pub pitch: f64
+    /// Extra light levels, from a muzzle flash.
+    pub extra_light: i32
+    /// The light level everything is drawn with, or -1 for the real one.
+    pub fixed_light: i32
+    /// The tic, which moves the animated walls and floors.
+    pub tic: u64
+    pub sky: u32
+}
+
+/// A wall piece that has been drawn, and what it hides.
+@derive(Copy)
+pub struct DrawnSeg {
+    pub x1: i64
+    pub x2: i64
+    pub seg: u32
+    pub hides: u8
+    /// A sprite standing this high is not hidden below; one reaching only
+    /// this high is not hidden above.
+    pub below_z: f64
+    pub above_z: f64
+    /// The scale at the left end, and its step per column.
+    pub scale: f64
+    pub scale_step: f64
+    /// The texture distance over depth at the left end, and its step.
+    pub u: f64
+    pub u_step: f64
+    /// Where the columns' clip rows start in the two clip lists.
+    pub clips: u64
+    /// The see-through texture, or NO_ID.
+    pub masked: u32
+}
+
+/// A sprite to be drawn: a patch standing in the world.
+@derive(Copy)
+pub struct Sprite {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub patch: u32
+    pub flip: bool
+    pub light: i32
+    pub bright: bool
+    pub shadow: bool
+}
+
+/// A sprite as it falls on the screen.
+@derive(Copy)
+struct Placed {
+    at: u64
+    scale: f64
+    left: f64
+}
+
+/// The drawn frame, and the renderer's working memory.
+///
+/// Pixels are palette indices. The height is 200 rows times `zoom`, and as in
+/// Doom the rows are meant to be shown a fifth taller than they are wide.
+pub struct Frame {
+    pub w: u64
+    pub h: u64
+    pub zoom: u64
+    /// How many rows the world takes; the status bar has the rest.
+    pub view_h: u64
+    pub pixels: Vec<u8>
+    /// Which of the fourteen palettes to show the frame with.
+    pub tint: u64
+    cam: Camera
+    sin: f64
+    cos: f64
+    focal: f64
+    center_x: f64
+    center_y: f64
+    /// The last row the ceiling side has filled, and the first row the floor
+    /// side has filled, for every column.
+    top: Vec<i64>
+    bottom: Vec<i64>
+    open: i64
+    row_slope: Vec<f64>
+    drawn: Vec<DrawnSeg>
+    /// The map lines that were in sight.
+    pub seen: Vec<u32>
+    clip_top: Vec<i64>
+    clip_bottom: Vec<i64>
+    masked_done: Vec<bool>
+    wall_light: Vec<u64>
+    flat_light: Vec<u64>
+    fuzz_at: u64
+}
+
+/// The light level of a wall, for 16 sector lights and 48 scales.
+fn build_wall_light() -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity<u64>(16 * 48)
+    for light in 0i64..16 {
+        for j in 0i64..48 {
+            let level = std.num.clamp((15 - light) * 4 - j / 2, 0, 31)
+            out.push(level.to_u64() * 256)
+        }
+    }
+    out
+}
+
+/// The light level of a floor, for 16 sector lights and 128 distances.
+fn build_flat_light() -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity<u64>(16 * 128)
+    for light in 0i64..16 {
+        for j in 0i64..128 {
+            let level = std.num.clamp((15 - light) * 4 - 160 / (j + 1) / 2, 0, 31)
+            out.push(level.to_u64() * 256)
+        }
+    }
+    out
+}
+
+/// A camera at a place, with nothing special about it.
+pub fn plain_camera(x: f64, y: f64, z: f64, angle: f64) -> Camera {
+    Camera { x: x, y: y, z: z, angle: angle, pitch: 0.0, extra_light: 0, fixed_light: -1, tic: 0, sky: NO_ID }
+}
+
+/// An empty frame, `w` columns wide and 200 times `zoom` rows high.
+pub fn new_frame(w: u64, zoom: u64) -> Frame {
+    let h = 200 * zoom
+    let view_h = (200 - BAR_ROWS) * zoom
+    Frame {
+        w: w
+        h: h
+        zoom: zoom
+        view_h: view_h
+        pixels: Vec.filled<u8>(w * h, 0)
+        tint: 0
+        cam: plain_camera(0.0, 0.0, 0.0, 0.0)
+        sin: 0.0
+        cos: 1.0
+        focal: 160.0 * zoom.to_f64()
+        center_x: w.to_f64() / 2.0
+        center_y: view_h.to_f64() / 2.0
+        top: Vec.filled<i64>(w, -1)
+        bottom: Vec.filled<i64>(w, 0)
+        open: 0
+        row_slope: Vec.filled<f64>(h, 0.0)
+        drawn: Vec.new()
+        seen: Vec.new()
+        clip_top: Vec.new()
+        clip_bottom: Vec.new()
+        masked_done: Vec.new()
+        wall_light: build_wall_light()
+        flat_light: build_flat_light()
+        fuzz_at: 0
+    }
+}
+
+/// The first pixel whose centre is at or past an edge.
+@inline
+fn first_pixel(edge: f64) -> i64 {
+    if edge > 100000.0 { return 100000 }
+    if edge < -100000.0 { return -100000 }
+    std.f64.ceil(edge - 0.5).to_i64()
+}
+
+/// The row of the light tables for a sector's light.
+fn light_row(light: i32, extra: i32) -> u64 {
+    std.num.clamp(light / 16 + extra, 0, 15).to_u64()
+}
+
+/// Draw the world from a camera, without its sprites.
+pub fn render_view(mut fb: Frame, a: Assets, l: Level, cam: Camera) {
+    let (sin, cos) = std.f64.sin_cos(cam.angle)
+    fb.cam = cam
+    fb.sin = sin
+    fb.cos = cos
+    fb.center_y = fb.view_h.to_f64() / 2.0 + cam.pitch * fb.focal
+    for x in 0..fb.w {
+        fb.top[x] = -1
+        fb.bottom[x] = fb.view_h.to_i64()
+    }
+    fb.open = fb.w.to_i64()
+    for y in 0..fb.view_h {
+        let off = std.f64.abs(y.to_f64() + 0.5 - fb.center_y)
+        fb.row_slope[y] = fb.focal / std.f64.max(off, 0.01)
+    }
+    fb.drawn.clear()
+    fb.seen.clear()
+    fb.clip_top.clear()
+    fb.clip_bottom.clear()
+    fb.masked_done.clear()
+    if l.nodes.len() == 0 { return }
+    draw_node(mut fb, a, l, (l.nodes.len() - 1).to_u32())
+}
+
+/// Draw one side of the map's tree, nearest corner first.
+fn draw_node(mut fb: Frame, a: Assets, l: Level, id: u32) {
+    if fb.open <= 0 { return }
+    if id & LEAF != 0 {
+        let sub = l.subsectors[(id & (LEAF - 1)).to_u64()]
+        for i in sub.first..sub.first + sub.count { draw_seg(mut fb, a, l, i) }
+        return
+    }
+    let n = l.nodes[id.to_u64()]
+    let right = on_right(n, fb.cam.x, fb.cam.y)
+    draw_node(mut fb, a, l, if right { n.right } else { n.left })
+    if box_visible(fb, n.bbox, if right { 4 } else { 0 }) {
+        draw_node(mut fb, a, l, if right { n.left } else { n.right })
+    }
+}
+
+/// Whether any open column can see into a box.
+///
+/// `at` is where the box's top, bottom, left and right are in `b`.
+fn box_visible(fb: Frame, b: [f64; 8], at: u64) -> bool {
+    let (t, d, lf, r) = (b[at], b[at + 1], b[at + 2], b[at + 3])
+    let px = fb.cam.x
+    let py = fb.cam.y
+    if px >= lf && px <= r && py >= d && py <= t { return true }
+    let xs: [f64; 5] = [lf, r, r, lf, lf]
+    let ys: [f64; 5] = [t, t, d, d, t]
+    let lo: f64 = 1000000.0
+    let hi: f64 = -1000000.0
+    for i in 0u64..4 {
+        let z1 = (xs[i] - px) * fb.cos + (ys[i] - py) * fb.sin
+        let s1 = (xs[i] - px) * fb.sin - (ys[i] - py) * fb.cos
+        let z2 = (xs[i + 1] - px) * fb.cos + (ys[i + 1] - py) * fb.sin
+        let s2 = (xs[i + 1] - px) * fb.sin - (ys[i + 1] - py) * fb.cos
+        if z1 < NEAR && z2 < NEAR { continue }
+        if z1 < NEAR {
+            s1 = s1 + (s2 - s1) * (NEAR - z1) / (z2 - z1)
+            z1 = NEAR
+        } else if z2 < NEAR {
+            s2 = s1 + (s2 - s1) * (NEAR - z1) / (z2 - z1)
+            z2 = NEAR
+        }
+        let e1 = s1 / z1
+        let e2 = s2 / z2
+        lo = std.f64.min(lo, std.f64.min(e1, e2))
+        hi = std.f64.max(hi, std.f64.max(e1, e2))
+    }
+    if lo > hi { return false }
+    let x1 = std.num.max(first_pixel(fb.center_x + lo * fb.focal) - 1, 0)
+    let x2 = std.num.min(first_pixel(fb.center_x + hi * fb.focal) + 1, fb.w.to_i64() - 1)
+    for x in x1..x2 + 1 {
+        if fb.top[x.to_u64()] + 1 < fb.bottom[x.to_u64()] { return true }
+    }
+    false
+}
+
+/// Draw one wall piece, and the floor and ceiling in front of it.
+fn draw_seg(mut fb: Frame, a: Assets, l: Level, index: u32) {
+    let sg = l.segs[index.to_u64()]
+    let v1 = l.vertices[sg.v1.to_u64()]
+    let v2 = l.vertices[sg.v2.to_u64()]
+    let cam = fb.cam
+    let z1 = (v1.x - cam.x) * fb.cos + (v1.y - cam.y) * fb.sin
+    let s1 = (v1.x - cam.x) * fb.sin - (v1.y - cam.y) * fb.cos
+    let z2 = (v2.x - cam.x) * fb.cos + (v2.y - cam.y) * fb.sin
+    let s2 = (v2.x - cam.x) * fb.sin - (v2.y - cam.y) * fb.cos
+    if z1 < NEAR && z2 < NEAR { return }
+    let side = l.sides[sg.side.to_u64()]
+    let length = std.f64.hypot(v2.x - v1.x, v2.y - v1.y)
+    let u1 = sg.offset + side.x_off.to_f64()
+    // special 48 is a wall that slides along, a pixel a tic
+    if l.lines[sg.line.to_u64()].special == 48 { u1 += (cam.tic % 4096).to_f64() }
+    let u2 = u1 + length
+    if z1 < NEAR {
+        let t = (NEAR - z1) / (z2 - z1)
+        s1 = s1 + (s2 - s1) * t
+        u1 = u1 + (u2 - u1) * t
+        z1 = NEAR
+    } else if z2 < NEAR {
+        let t = (NEAR - z1) / (z2 - z1)
+        s2 = s1 + (s2 - s1) * t
+        u2 = u1 + (u2 - u1) * t
+        z2 = NEAR
+    }
+    let sx1 = fb.center_x + s1 * fb.focal / z1
+    let sx2 = fb.center_x + s2 * fb.focal / z2
+    // a piece that runs right to left shows its back
+    if sx1 >= sx2 { return }
+    let x1 = std.num.max(first_pixel(sx1), 0)
+    let x2 = std.num.min(first_pixel(sx2), fb.w.to_i64()) - 1
+    if x1 > x2 { return }
+
+    let front = l.sectors[sg.front.to_u64()]
+    let line = l.lines[sg.line.to_u64()]
+    let eye = cam.z
+    let sky = a.sky_flat
+    let front_floor = front.floor_h
+    let front_ceil = front.ceil_h
+    let solid = true
+    let back_floor = front_floor
+    let back_ceil = front_ceil
+    let upper = NO_ID
+    let lower = NO_ID
+    let middle = NO_ID
+    let masked = NO_ID
+    let mark_floor = true
+    let mark_ceil = true
+    // what a sky joined to a sky looks like: no wall between them
+    let wall_top = front_ceil
+    if sg.back >= 0 {
+        let back = l.sectors[sg.back.to_u64()]
+        back_floor = back.floor_h
+        back_ceil = back.ceil_h
+        let same_flats = back.floor_id == front.floor_id && back.ceil_id == front.ceil_id && back.light == front.light
+        if back_floor == front_floor && back_ceil == front_ceil && same_flats && side.middle_id == NO_ID { return }
+        solid = back_ceil <= front_floor || back_floor >= front_ceil || back_ceil <= back_floor
+        if front.ceil_id == sky && back.ceil_id == sky {
+            wall_top = back_ceil
+            // the sky of a shut sector still has to be drawn over it
+            if solid && back_ceil < front_ceil { wall_top = back_ceil }
+        }
+        mark_floor = solid || back_floor != front_floor || back.floor_id != front.floor_id || back.light != front.light
+        mark_ceil = solid || wall_top != back_ceil || back.ceil_id != front.ceil_id || back.light != front.light || (front.ceil_id == sky && back_ceil != front_ceil)
+        if back_ceil < wall_top { upper = side.upper_id }
+        if back_floor > front_floor { lower = side.lower_id }
+        masked = side.middle_id
+    } else {
+        middle = side.middle_id
+    }
+
+    // depth changes as one over itself across the screen, so scale is linear
+    let scale1 = fb.focal / z1
+    let scale2 = fb.focal / z2
+    let span = sx2 - sx1
+    let scale_step = (scale2 - scale1) / span
+    let u_step = (u2 * scale2 - u1 * scale1) / span
+    let first = x1.to_f64() + 0.5 - sx1
+    let scale = scale1 + scale_step * first
+    let u = u1 * scale1 + u_step * first
+
+    let clips = fb.clip_top.len()
+    let hides: u8 = 0
+    let below_z: f64 = -1000000.0
+    let above_z: f64 = 1000000.0
+    if solid {
+        hides = HIDES_BELOW | HIDES_ABOVE
+        below_z = 1000000.0
+        above_z = -1000000.0
+    } else {
+        if front_floor > back_floor { hides = hides | HIDES_BELOW; below_z = front_floor }
+        else if back_floor > eye { hides = hides | HIDES_BELOW; below_z = 1000000.0 }
+        if front_ceil < back_ceil { hides = hides | HIDES_ABOVE; above_z = front_ceil }
+        else if back_ceil < eye { hides = hides | HIDES_ABOVE; above_z = -1000000.0 }
+        if masked != NO_ID {
+            hides = HIDES_BELOW | HIDES_ABOVE
+            below_z = 1000000.0
+            above_z = -1000000.0
+        }
+    }
+    if hides != 0 {
+        fb.drawn.push(DrawnSeg {
+            x1: x1, x2: x2, seg: index, hides: hides, below_z: below_z, above_z: above_z
+            scale: scale, scale_step: scale_step, u: u, u_step: u_step, clips: clips, masked: masked
+        })
+    }
+
+    let y_off = side.y_off.to_f64()
+    let upper_mid = wall_top - eye + y_off
+    if upper != NO_ID {
+        upper = animated(a.texture_anim, upper, cam.tic)
+        if line.flags & LINE_UPPER_UNPEGGED == 0 {
+            upper_mid = back_ceil + a.textures[upper.to_u64()].height.to_f64() - eye + y_off
+        }
+    }
+    let lower_mid = if line.flags & LINE_LOWER_UNPEGGED != 0 { front_ceil } else { back_floor }
+    lower_mid = lower_mid - eye + y_off
+    if lower != NO_ID { lower = animated(a.texture_anim, lower, cam.tic) }
+    let middle_mid = front_ceil - eye + y_off
+    if middle != NO_ID {
+        middle = animated(a.texture_anim, middle, cam.tic)
+        if line.flags & LINE_LOWER_UNPEGGED != 0 {
+            middle_mid = front_floor + a.textures[middle.to_u64()].height.to_f64() - eye + y_off
+        }
+    }
+
+    let wall_row = light_row(front.light, cam.extra_light + wall_contrast(v1, v2)) * 48
+    let flat_row = light_row(front.light, cam.extra_light) * 128
+    let zoom = fb.zoom.to_f64()
+    let floor_flat = if front.floor_id == NO_ID || front.floor_id == sky { front.floor_id } else { animated(a.flat_anim, front.floor_id, cam.tic) }
+    let ceil_flat = if front.ceil_id == NO_ID || front.ceil_id == sky { front.ceil_id } else { animated(a.flat_anim, front.ceil_id, cam.tic) }
+
+    let in_sight = false
+    for x in x1..x2 + 1 {
+        let xi = x.to_u64()
+        let top = fb.top[xi]
+        let bottom = fb.bottom[xi]
+        if top + 1 < bottom {
+            in_sight = true
+            let yl = std.num.max(first_pixel(fb.center_y - (wall_top - eye) * scale), top + 1)
+            let yh = std.num.min(first_pixel(fb.center_y - (front_floor - eye) * scale), bottom) - 1
+            if mark_ceil {
+                let to = std.num.min(yl, bottom) - 1
+                if ceil_flat == sky {
+                    draw_sky(mut fb, a, xi, top + 1, to)
+                } else if front_ceil > eye {
+                    draw_flat(mut fb, a, xi, top + 1, to, ceil_flat, front_ceil - eye, flat_row)
+                }
+            }
+            if mark_floor {
+                let from = std.num.max(yh, top) + 1
+                if floor_flat == sky {
+                    draw_sky(mut fb, a, xi, from, bottom - 1)
+                } else if front_floor < eye {
+                    draw_flat(mut fb, a, xi, from, bottom - 1, floor_flat, eye - front_floor, flat_row)
+                }
+            }
+            let tu = u / scale
+            let inv = 1.0 / scale
+            let j = std.num.min((scale * 16.0 / zoom).to_u64(), 47)
+            let map = if cam.fixed_light >= 0 { cam.fixed_light.to_u64() * 256 } else { fb.wall_light[wall_row + j] }
+            if sg.back < 0 {
+                if middle != NO_ID { draw_wall(mut fb, a, xi, yl, yh, a.textures[middle.to_u64()], tu, middle_mid, inv, map) }
+            } else {
+                let new_top = if mark_ceil { std.num.min(yl, bottom) - 1 } else { top }
+                if back_ceil < wall_top {
+                    let mid = std.num.min(first_pixel(fb.center_y - (back_ceil - eye) * scale) - 1, yh)
+                    if mid >= yl {
+                        if upper != NO_ID { draw_wall(mut fb, a, xi, yl, mid, a.textures[upper.to_u64()], tu, upper_mid, inv, map) }
+                        new_top = mid
+                    }
+                }
+                let new_bottom = if mark_floor { std.num.max(yh, top) + 1 } else { bottom }
+                if back_floor > front_floor {
+                    let mid = std.num.max(first_pixel(fb.center_y - (back_floor - eye) * scale), new_top + 1)
+                    if mid <= yh {
+                        if lower != NO_ID { draw_wall(mut fb, a, xi, mid, yh, a.textures[lower.to_u64()], tu, lower_mid, inv, map) }
+                        new_bottom = mid
+                    }
+                }
+                fb.top[xi] = new_top
+                fb.bottom[xi] = new_bottom
+            }
+            if solid {
+                fb.top[xi] = fb.view_h.to_i64()
+                fb.bottom[xi] = -1
+            }
+            if fb.top[xi] + 1 >= fb.bottom[xi] { fb.open -= 1 }
+        }
+        if hides != 0 {
+            fb.clip_top.push(fb.top[xi])
+            fb.clip_bottom.push(fb.bottom[xi])
+            fb.masked_done.push(false)
+        }
+        scale += scale_step
+        u += u_step
+    }
+    if in_sight { fb.seen.push(sg.line) }
+}
+
+/// Doom draws walls that run north and south a little lighter, and walls that
+/// run east and west a little darker, so that corners stand out.
+fn wall_contrast(v1: Vertex, v2: Vertex) -> i32 {
+    if v1.y == v2.y { return -1 }
+    if v1.x == v2.x { return 1 }
+    0
+}
+
+/// A column of a texture, for a distance along the wall.
+@inline
+fn texture_column(tex: Tex, u: f64) -> [u8] {
+    let w = tex.width.to_i64()
+    let h = tex.height.to_u64()
+    let col = std.f64.floor(u).to_i64() % w
+    if col < 0 { col += w }
+    let at = col.to_u64() * h
+    tex.pixels[at..at + h]
+}
+
+/// Draw rows `y0` to `y1` of a wall column, repeating the texture.
+fn draw_wall(mut fb: Frame, a: Assets, x: u64, y0: i64, y1: i64, tex: Tex, u: f64, mid: f64, inv: f64, map: u64) {
+    if y0 > y1 { return }
+    let column = texture_column(tex, u)
+    let light: [u8] = a.colormap[map..map + 256]
+    let limit = tex.height.to_i64() << 16
+    let at = ((mid + (y0.to_f64() + 0.5 - fb.center_y) * inv) * 65536.0).to_i64() % limit
+    if at < 0 { at += limit }
+    let step = (inv * 65536.0).to_i64() % limit
+    let w = fb.w
+    let out = y0.to_u64() * w + x
+    for _ in y0..y1 + 1 {
+        fb.pixels[out] = light[column[(at >> 16).to_u64()].to_u64()]
+        out += w
+        at += step
+        if at >= limit { at -= limit }
+    }
+}
+
+/// Draw rows `y0` to `y1` of a floor or ceiling `height` away from the eye.
+fn draw_flat(mut fb: Frame, a: Assets, x: u64, y0: i64, y1: i64, flat: u32, height: f64, row: u64) {
+    if y0 > y1 || flat == NO_ID { return }
+    let pixels: [u8] = a.flats[flat.to_u64()].pixels.view_of()
+    let across = (x.to_f64() + 0.5 - fb.center_x) / fb.focal
+    let dx = fb.cos + fb.sin * across
+    let dy = fb.sin - fb.cos * across
+    let cam = fb.cam
+    let w = fb.w
+    let out = y0.to_u64() * w + x
+    for y in y0..y1 + 1 {
+        let d = height * fb.row_slope[y.to_u64()]
+        // the big number keeps the sum positive, so cutting it is a floor
+        let fx = (cam.x + dx * d + 4194304.0).to_i64() & 63
+        let fy = (4194304.0 - (cam.y + dy * d)).to_i64() & 63
+        let map = if cam.fixed_light >= 0 { cam.fixed_light.to_u64() * 256 } else { fb.flat_light[row + std.num.min((d / 16.0).to_u64(), 127)] }
+        fb.pixels[out] = a.colormap[map + pixels[(fy * 64 + fx).to_u64()].to_u64()]
+        out += w
+    }
+}
+
+/// Draw rows `y0` to `y1` of the sky, which turns with the view.
+fn draw_sky(mut fb: Frame, a: Assets, x: u64, y0: i64, y1: i64) {
+    if y0 > y1 || fb.cam.sky == NO_ID { return }
+    let tex = a.textures[fb.cam.sky.to_u64()]
+    let turn = fb.cam.angle - std.f64.atan((x.to_f64() + 0.5 - fb.center_x) / fb.focal)
+    let column = texture_column(tex, turn * 1024.0 / std.f64.TAU)
+    // inverse light reaches the sky too
+    let map: u64 = if fb.cam.fixed_light == 32 { 32 * 256 } else { 0 }
+    let zoom = fb.zoom.to_f64()
+    let last = tex.height.to_i64() - 1
+    for y in y0..y1 + 1 {
+        let v = (100.0 + (y.to_f64() + 0.5 - fb.center_y) / zoom).to_i64()
+        let c = column[std.num.clamp(v, 0, last).to_u64()]
+        fb.pixels[y.to_u64() * fb.w + x] = a.colormap[map + c.to_u64()]
+    }
+}
+
+/// The patch of a sprite's frame as seen from the camera, and whether it is
+/// mirrored. `angle` is the way the thing faces.
+pub fn sprite_patch(a: Assets, set: u32, frame: u64, cam: Camera, x: f64, y: f64, angle: f64) -> Option<(u32, bool)> {
+    let frames = a.sprites[set.to_u64()].frames.view_of()
+    if frame >= frames.len() { return .None }
+    let toward = std.f64.atan2(y - cam.y, x - cam.x)
+    let turn = std.f64.rem_euclid((toward - angle) / std.f64.TAU + 0.5 + 0.0625, 1.0)
+    let side = std.num.min((turn * 8.0).to_u64(), 7)
+    let patch = frames[frame].patch[side]
+    if patch == NO_ID { return .None }
+    .Some((patch, frames[frame].flip[side]))
+}
+
+/// Draw the sprites and the see-through walls, from the back to the front.
+pub fn render_sprites(mut fb: Frame, a: Assets, l: Level, sprites: Vec<Sprite>) {
+    let placed: Vec<Placed> = Vec.new()
+    for i in 0..sprites.len() {
+        let s = sprites[i]
+        let dx = s.x - fb.cam.x
+        let dy = s.y - fb.cam.y
+        let z = dx * fb.cos + dy * fb.sin
+        if z < SPRITE_NEAR { continue }
+        let side = dx * fb.sin - dy * fb.cos
+        if std.f64.abs(side) > z * 4.0 { continue }
+        let patch = a.patches[s.patch.to_u64()]
+        let origin = if s.flip { patch.tex.width.to_i32() - patch.left } else { patch.left }
+        placed.push(Placed { at: i, scale: fb.focal / z, left: side - origin.to_f64() })
+    }
+    placed.sort_by { p, q => p.scale.cmp(q.scale) }
+    for p in placed { draw_sprite(mut fb, a, l, sprites[p.at], p) }
+    let i = fb.drawn.len()
+    while i > 0 {
+        i -= 1
+        let ds = fb.drawn[i]
+        if ds.masked != NO_ID { draw_masked(mut fb, a, l, ds, ds.x1, ds.x2) }
+    }
+}
+
+/// Draw one sprite, hidden by the wall pieces in front of it.
+fn draw_sprite(mut fb: Frame, a: Assets, l: Level, s: Sprite, p: Placed) {
+    let patch = a.patches[s.patch.to_u64()]
+    let sw = patch.tex.width.to_i64()
+    let left = fb.center_x + p.left * p.scale
+    let x1 = std.num.max(first_pixel(left), 0)
+    let x2 = std.num.min(first_pixel(left + sw.to_f64() * p.scale), fb.w.to_i64()) - 1
+    if x1 > x2 { return }
+    let count = (x2 - x1 + 1).to_u64()
+    let hidden_top: Vec<i64> = Vec.filled<i64>(count, -1)
+    let hidden_bottom: Vec<i64> = Vec.filled<i64>(count, fb.view_h.to_i64())
+    let set_top: Vec<bool> = Vec.filled<bool>(count, false)
+    let set_bottom: Vec<bool> = Vec.filled<bool>(count, false)
+    let sprite_top = s.z + patch.top.to_f64()
+
+    // the newest pieces are the furthest, so the last word is the nearest's
+    let i = fb.drawn.len()
+    while i > 0 {
+        i -= 1
+        let ds = fb.drawn[i]
+        if ds.x1 > x2 || ds.x2 < x1 { continue }
+        let from = std.num.max(ds.x1, x1)
+        let to = std.num.min(ds.x2, x2)
+        let end_scale = ds.scale + ds.scale_step * (ds.x2 - ds.x1).to_f64()
+        let low = std.f64.min(ds.scale, end_scale)
+        let high = std.f64.max(ds.scale, end_scale)
+        if high < p.scale || (low < p.scale && !behind_seg(l, ds.seg, s.x, s.y)) {
+            if ds.masked != NO_ID { draw_masked(mut fb, a, l, ds, from, to) }
+            continue
+        }
+        let below = ds.hides & HIDES_BELOW != 0 && s.z < ds.below_z
+        let above = ds.hides & HIDES_ABOVE != 0 && sprite_top > ds.above_z
+        for x in from..to + 1 {
+            let k = (x - x1).to_u64()
+            let c = ds.clips + (x - ds.x1).to_u64()
+            if below && !set_bottom[k] { set_bottom[k] = true; hidden_bottom[k] = fb.clip_bottom[c] }
+            if above && !set_top[k] { set_top[k] = true; hidden_top[k] = fb.clip_top[c] }
+        }
+    }
+
+    let map: u64 = if fb.cam.fixed_light >= 0 {
+        fb.cam.fixed_light.to_u64() * 256
+    } else if s.bright {
+        0
+    } else {
+        let j = std.num.min((p.scale * 16.0 / fb.zoom.to_f64()).to_u64(), 47)
+        fb.wall_light[light_row(s.light, fb.cam.extra_light) * 48 + j]
+    }
+    let inv = 1.0 / p.scale
+    let mid = sprite_top - fb.cam.z
+    for x in x1..x2 + 1 {
+        let k = (x - x1).to_u64()
+        let u = std.num.clamp(((x.to_f64() + 0.5 - left) * inv).to_i64(), 0, sw - 1)
+        if s.flip { u = sw - 1 - u }
+        draw_post(mut fb, a, x.to_u64(), hidden_top[k], hidden_bottom[k], patch.tex, u.to_u64(), mid, inv, map, s.shadow)
+    }
+}
+
+/// Whether a point is behind a wall piece, seen from the side it was drawn.
+fn behind_seg(l: Level, seg: u32, x: f64, y: f64) -> bool {
+    let sg = l.segs[seg.to_u64()]
+    let a = l.vertices[sg.v1.to_u64()]
+    let b = l.vertices[sg.v2.to_u64()]
+    cross3(a.x, a.y, b.x, b.y, x, y) >= 0.0
+}
+
+/// Draw a column of a picture with holes in it, once, between two clip rows.
+fn draw_post(mut fb: Frame, a: Assets, x: u64, top: i64, bottom: i64, tex: Tex, col: u64, mid: f64, inv: f64, map: u64, shadow: bool) {
+    let h = tex.height.to_i64()
+    let y0 = std.num.max(first_pixel(fb.center_y - mid / inv), top + 1)
+    let y1 = std.num.min(first_pixel(fb.center_y - (mid - h.to_f64()) / inv), bottom) - 1
+    if y0 > y1 { return }
+    let at = col * h.to_u64()
+    let column: [u8] = tex.pixels[at..at + h.to_u64()]
+    let light: [u8] = a.colormap[map..map + 256]
+    let v = ((mid + (y0.to_f64() + 0.5 - fb.center_y) * inv) * 65536.0).to_i64()
+    let step = (inv * 65536.0).to_i64()
+    let limit = (h << 16) - 1
+    let w = fb.w
+    let out = y0.to_u64() * w + x
+    for y in y0..y1 + 1 {
+        let c = column[(std.num.clamp(v, 0, limit) >> 16).to_u64()]
+        if c != 0 {
+            if shadow {
+                // a spectre is the picture behind it, shaken and darkened
+                let up = fuzz_up(fb.fuzz_at)
+                fb.fuzz_at += 1
+                let row = if up { y - fb.zoom.to_i64() } else { y + fb.zoom.to_i64() }
+                row = std.num.clamp(row, 0, fb.view_h.to_i64() - 1)
+                let under = fb.pixels[row.to_u64() * w + x]
+                fb.pixels[out] = a.colormap[6 * 256 + under.to_u64()]
+            } else {
+                fb.pixels[out] = light[c.to_u64()]
+            }
+        }
+        out += w
+        v += step
+    }
+}
+
+/// Doom's fuzz pattern: whether each of fifty pixels looks up or down.
+fn fuzz_up(at: u64) -> bool {
+    let bits: u64 = 0b01001001100011000110000110110100100110001101101101
+    (bits >> (at % 50)) & 1 == 1
+}
+
+/// Draw some columns of a see-through wall that are not drawn yet.
+fn draw_masked(mut fb: Frame, a: Assets, l: Level, ds: DrawnSeg, from: i64, to: i64) {
+    let sg = l.segs[ds.seg.to_u64()]
+    if sg.back < 0 { return }
+    let front = l.sectors[sg.front.to_u64()]
+    let back = l.sectors[sg.back.to_u64()]
+    let side = l.sides[sg.side.to_u64()]
+    let tex = a.textures[animated(a.texture_anim, ds.masked, fb.cam.tic).to_u64()]
+    let mid = if l.lines[sg.line.to_u64()].flags & LINE_LOWER_UNPEGGED != 0 {
+        std.f64.max(front.floor_h, back.floor_h) + tex.height.to_f64()
+    } else {
+        std.f64.min(front.ceil_h, back.ceil_h)
+    }
+    mid = mid - fb.cam.z + side.y_off.to_f64()
+    let contrast = wall_contrast(l.vertices[sg.v1.to_u64()], l.vertices[sg.v2.to_u64()])
+    let row = light_row(front.light, fb.cam.extra_light + contrast) * 48
+    for x in from..to + 1 {
+        let k = (x - ds.x1).to_u64()
+        let c = ds.clips + k
+        if fb.masked_done[c] { continue }
+        fb.masked_done[c] = true
+        let scale = ds.scale + ds.scale_step * k.to_f64()
+        let u = std.f64.rem_euclid((ds.u + ds.u_step * k.to_f64()) / scale, tex.width.to_f64()).to_u64()
+        let j = std.num.min((scale * 16.0 / fb.zoom.to_f64()).to_u64(), 47)
+        let map = if fb.cam.fixed_light >= 0 { fb.cam.fixed_light.to_u64() * 256 } else { fb.wall_light[row + j] }
+        draw_post(mut fb, a, x.to_u64(), fb.clip_top[c], fb.clip_bottom[c], tex, std.num.min(u, tex.width.to_u64() - 1), mid, 1.0 / scale, map, false)
+    }
+}
+
+/// The column of the frame where the middle 320 columns of the page start.
+pub fn page_left(fb: Frame) -> i64 {
+    (fb.w.to_i64() - 320 * fb.zoom.to_i64()) / 2
+}
+
+/// Draw a patch at a place on Doom's 320 by 200 page.
+///
+/// `map` is a light level; nothing is drawn below row `last`.
+pub fn draw_patch(mut fb: Frame, a: Assets, id: u32, x: i64, y: i64, map: u64, last: u64) {
+    let patch = a.patches[id.to_u64()]
+    let zoom = fb.zoom.to_i64()
+    let left = page_left(fb) + (x - patch.left.to_i64()) * zoom
+    let top = (y - patch.top.to_i64()) * zoom
+    let pw = patch.tex.width.to_i64()
+    let ph = patch.tex.height.to_i64()
+    for px in std.num.max(left, 0)..std.num.min(left + pw * zoom, fb.w.to_i64()) {
+        let col = (px - left) / zoom * ph
+        for py in std.num.max(top, 0)..std.num.min(top + ph * zoom, last.to_i64()) {
+            let c = patch.tex.pixels[(col + (py - top) / zoom).to_u64()]
+            if c != 0 { fb.pixels[py.to_u64() * fb.w + px.to_u64()] = a.colormap[map * 256 + c.to_u64()] }
+        }
+    }
+}
+
+/// Draw a graphic by name, if the WAD has it.
+pub fn draw_graphic(mut fb: Frame, a: Assets, name: str, x: i64, y: i64) {
+    let .Some(id) = a.graphics.lookup(name) else { return }
+    draw_patch(mut fb, a, id, x, y, 0, fb.h)
+}
+
+/// The light level something in the player's hands is drawn with.
+pub fn hand_light(fb: Frame, light: i32) -> u64 {
+    if fb.cam.fixed_light >= 0 { return fb.cam.fixed_light.to_u64() }
+    fb.wall_light[light_row(light, fb.cam.extra_light) * 48 + 47] / 256
+}
+
+/// Fill the whole frame with one palette index.
+pub fn clear_frame(mut fb: Frame, c: u8) {
+    for i in 0..fb.pixels.len() { fb.pixels[i] = c }
+}

@@ -1,0 +1,114 @@
+# =============================================================================
+# Game data
+# =============================================================================
+
+# The commercial Doom II game file. Everyone brings their own.
+doom2.wad
+
+# =============================================================================
+# Blood
+# =============================================================================
+
+# Compiler store, package checkout and build cache.
+.blood/
+
+# Workspace-root binaries written by `blood build`. The name comes from the
+# package: sanguineus.core -> sanguineus, sanguineus.gui -> sanguineus-gui.
+/sanguineus
+/sanguineus-*
+
+# The release binaries, built by tools/install.sh and the release notes.
+/dist/
+
+# The machines the Windows release is built on, named for this machine
+# alone: tools/release.env
+/tools/release.env
+
+# LLVM IR emitted by `blood build --emit ir`.
+*.ir
+
+# WebAssembly targets (`blood build --target wasm`).
+*.wasm
+
+# Local GUI captures from development (not referenced by the project).
+/gui-*.png
+
+# =============================================================================
+# Linux
+# =============================================================================
+
+*.o
+*.a
+*.so
+*.so.*
+*.lo
+*.la
+*.ko
+*.elf
+*.gch
+*.pch
+
+# Coverage output.
+*.gcda
+*.gcno
+*.gcov
+
+# Core dumps, at the workspace root only.
+/core
+/core.*
+
+# =============================================================================
+# Windows
+# =============================================================================
+
+*.exe
+*.dll
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.obj
+*.res
+*.iobj
+*.ipdb
+*.tlog
+*.idb
+*.wixobj
+*.wixpdb
+*.xsdb
+
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# =============================================================================
+# macOS
+# =============================================================================
+
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+.TemporaryItems
+.fseventsd
+.apdisk
+Icon?
+
+# Debug symbol bundles (macOS and Linux).
+*.dSYM/
+
+# Shared libraries.
+*.dylib
+
+# =============================================================================
+# Editors
+# =============================================================================
+
+*~
+*.swp
+*.swo
+.\#*
+\#*\#
+.vscode/

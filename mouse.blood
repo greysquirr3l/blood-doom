@@ -1,0 +1,127 @@
+namespace blood_doom
+
+// The mouse: turning, looking, shooting, using and changing weapons.
+//
+// A terminal says where the pointer is, not how far the mouse went, and the
+// pointer stops at the edge of the window. So moving the pointer turns the
+// player, and holding it against the left or right edge keeps them turning.
+
+/// How far one pixel of movement turns the player, in radians.
+const MOUSE_TURN: f64 = 0.0035
+/// How much of the window, at each side, keeps the player turning.
+const MOUSE_EDGE: f64 = 0.06
+/// How far the player looks from the top of the window to the bottom.
+const MOUSE_LOOK: f64 = 1.2
+/// How far the pointer can go at once and still have been moved by hand. It
+/// goes further when it leaves the window and comes back somewhere else.
+const MOUSE_JUMP: f64 = 0.35
+
+/// The bits of the terminal's mouse codes.
+const MOUSE_MOVED: u32 = 32
+const MOUSE_WHEEL: u32 = 64
+const MOUSE_ODD: u32 = 0xFFFFFF80
+
+/// Where the mouse is and what it is doing.
+pub struct Mouse {
+    /// How quickly it turns the player. 0 is a mouse that is not used.
+    pub speed: f64
+    /// Whether places are in pixels, or in letters.
+    pub pixels: bool
+    /// The size of the window, in pixels.
+    pub wide: f64
+    pub high: f64
+    /// The size of one step of the pointer, in pixels.
+    pub step_x: f64
+    pub step_y: f64
+    pub x: f64
+    pub y: f64
+    /// Whether the place is known yet.
+    pub placed: bool
+    /// What has not been handed to the player yet, in radians.
+    pub turn: f64
+    pub look: f64
+    pub fire: bool
+}
+
+/// A mouse that has not moved yet.
+pub fn new_mouse(speed: f64, pixels: bool) -> Mouse {
+    Mouse {
+        speed: speed, pixels: pixels, wide: 1.0, high: 1.0, step_x: 1.0, step_y: 1.0
+        x: 0.0, y: 0.0, placed: false, turn: 0.0, look: 0.0, fire: false
+    }
+}
+
+/// Tell the mouse how big the terminal is: columns, rows, and its pixels.
+pub fn fit_mouse(mut m: Mouse, size: (u64, u64, u64, u64)) {
+    let (cols, rows, px, py) = size
+    // a terminal that does not know its pixels gets letters of a common size
+    m.wide = if px > 0 { px.to_f64() } else { cols.to_f64() * 9.0 }
+    m.high = if py > 0 { py.to_f64() } else { rows.to_f64() * 18.0 }
+    m.step_x = if m.pixels { 1.0 } else { m.wide / cols.to_f64() }
+    m.step_y = if m.pixels { 1.0 } else { m.high / rows.to_f64() }
+    m.placed = false
+}
+
+/// What the mouse asks for, besides turning and shooting.
+@derive(Copy, Eq)
+pub enum Click {
+    Nothing
+    Fire
+    Use
+    WheelUp
+    WheelDown
+}
+
+/// Take in what the terminal said about the mouse.
+pub fn mouse_event(mut m: Mouse, code: u32, x: u32, y: u32, down: bool) -> Click {
+    // kitty also says when the pointer leaves, with no place to go with it
+    if m.speed <= 0.0 || code & MOUSE_ODD != 0 { return .Nothing }
+    if code & MOUSE_WHEEL != 0 {
+        return match code & 3 { 0 => .WheelUp, 1 => .WheelDown, _ => .Nothing }
+    }
+    let nx = (x.to_f64() - 0.5) * m.step_x
+    let ny = (y.to_f64() - 0.5) * m.step_y
+    let dx = nx - m.x
+    let dy = ny - m.y
+    if m.placed && std.f64.abs(dx) < m.wide * MOUSE_JUMP && std.f64.abs(dy) < m.high * MOUSE_JUMP * 1.5 {
+        m.turn -= dx * MOUSE_TURN * m.speed
+        m.look -= dy / m.high * MOUSE_LOOK
+    }
+    m.x = nx
+    m.y = ny
+    m.placed = true
+    if code & MOUSE_MOVED != 0 { return .Nothing }
+    match code & 3 {
+        0 => { m.fire = down; if down { .Fire } else { .Nothing } }
+        2 => if down { .Use } else { .Nothing }
+        _ => .Nothing
+    }
+}
+
+/// Forget what the mouse was doing, when the window is not in front.
+pub fn rest_mouse(mut m: Mouse) {
+    m.placed = false
+    m.fire = false
+    m.turn = 0.0
+    m.look = 0.0
+}
+
+/// How hard the pointer pushes at an edge: 1 at the left, -1 at the right.
+fn edge_push(m: Mouse) -> f64 {
+    if !m.placed || m.speed <= 0.0 { return 0.0 }
+    let band = m.wide * MOUSE_EDGE
+    if m.x < band { return std.f64.min((band - m.x) / band, 1.0) }
+    if m.x > m.wide - band { return -std.f64.min((m.x - m.wide + band) / band, 1.0) }
+    0.0
+}
+
+/// Add what the mouse did since the last tic to what the keys ask for.
+pub fn mouse_cmd(mut m: Mouse, mut cmd: Cmd) {
+    // letters are coarse, so a step of one is spread over a few tics
+    let share = if m.pixels { 1.0 } else { 0.5 }
+    cmd.mouse_turn = m.turn * share + edge_push(m) * 0.08
+    cmd.mouse_look = m.look * share
+    m.turn -= m.turn * share
+    m.look -= m.look * share
+    if m.fire { cmd.fire = true }
+}

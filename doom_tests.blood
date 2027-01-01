@@ -1,0 +1,1868 @@
+namespace blood_doom
+
+/// The WAD the tests look at.
+fn load_wad() -> Wad needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read("assets/doom2.wad")?
+    parse_wad(move data)
+}
+
+/// The first map of the WAD.
+fn load_first_map(w: Wad) -> Level fails { std.sys.IoError } {
+    let maps = map_lumps(w)
+    if maps.len() == 0 { fail std.sys.IoError { path: "assets/doom2.wad", kind: .NotFound } }
+    let l = match load_level(w, maps[0].0) { .Some(v) => v, .None => fail std.sys.IoError { path: "assets/doom2.wad", kind: .NotFound } }
+    l
+}
+
+/// The first map, ready to draw and play.
+fn bound_map(w: Wad, a: Assets, name: str) -> Level fails { std.sys.IoError } {
+    for m in map_lumps(w) {
+        if m.1 != name { continue }
+        let .Some(l) = load_level(w, m.0) else { break }
+        bind_level(mut l, a)
+        return l
+    }
+    fail std.sys.IoError { path: "assets/doom2.wad", kind: .NotFound }
+}
+
+/// How many pixels of a frame are not black.
+fn count_lit(fb: Frame) -> u64 {
+    let lit: u64 = 0
+    let i: u64 = 0
+    while i < fb.pixels.len() {
+        let px = fb.pixels[i]
+        if px != 0 { lit += 1 }
+        i += 1
+    }
+    lit
+}
+
+/// A game that has just started on the first map.
+fn fresh_game(w: Wad) -> Game fails { std.sys.IoError } {
+    let maps = map_lumps(w)
+    if maps.len() == 0 { fail std.sys.IoError { path: "assets/doom2.wad", kind: .NotFound } }
+    let l = load_first_map(w)?
+    start_level(move l, maps[0].0, new_player())
+}
+
+
+/// Every monster in Doom II.
+const ALL_MONSTERS: [u16; 17] = [3001, 3002, 3003, 3004, 3005, 3006, 7, 9, 16, 58, 64, 65, 66, 67, 68, 69, 71]
+
+/// The monsters that claw.
+const CLAW_MONSTERS: [u16; 8] = [3001, 3002, 3003, 3005, 3006, 58, 66, 69]
+
+/// The monsters that shoot.
+const GUN_MONSTERS: [u16; 4] = [3004, 9, 65, 7]
+
+/// The monsters that throw something.
+const MISSILE_MONSTERS: [u16; 8] = [3001, 3003, 3005, 16, 66, 67, 68, 69]
+
+/// A spot away from the player that the player can see.
+fn clear_spot(g: Game, away: f64) -> (f64, f64) {
+    let dirs: [f64; 16] = [1.0, 0.0, 0.7071, 0.7071, 0.0, 1.0, -0.7071, 0.7071, -1.0, 0.0, -0.7071, -0.7071, 0.0, -1.0, 0.7071, -0.7071]
+    let i: u64 = 0
+    while i < 8 {
+        let dx = dirs[i * 2]
+        let dy = dirs[i * 2 + 1]
+        let (d, _) = cast_ray(g.level, g.player.x, g.player.y, dx, dy, away + 40.0)
+        if d > away {
+            return (g.player.x + dx * away, g.player.y + dy * away)
+        }
+        i += 1
+    }
+    (g.player.x, g.player.y)
+}
+
+/// The floor height at a point.
+fn floor_at(g: Game, x: f64, y: f64) -> f64 {
+    match sector_at(g.level, x, y) { .Some(v) => g.level.sectors[v.to_u64()].floor_h, .None => 0.0 }
+}
+
+/// A place in the level with plenty of room around it.
+fn open_spot(g: Game) -> (f64, f64) {
+    let dirs: [f64; 8] = [1.0, 0.0, 0.0, 1.0, -1.0, 0.0, 0.0, -1.0]
+    let best = 0.0
+    let bx = g.player.x
+    let by = g.player.y
+    for t in g.level.things {
+        let clear = 400.0
+        let i: u64 = 0
+        while i < 4 {
+            let dx = dirs[i * 2]
+            let dy = dirs[i * 2 + 1]
+            let (d, _) = cast_ray(g.level, t.x, t.y, dx, dy, 400.0)
+            if d < clear { clear = d }
+            i += 1
+        }
+        if clear > best {
+            best = clear
+            bx = t.x
+            by = t.y
+        }
+    }
+    (bx, by)
+}
+
+/// How far a thing is from the player.
+fn actor_dist(g: Game, index: u64) -> f64 {
+    let dx = g.actors[index].x - g.player.x
+    let dy = g.actors[index].y - g.player.y
+    std.f64.sqrt(dx * dx + dy * dy)
+}
+
+/// Put a monster into the level and point it at the player.
+fn place_awake(mut g: Game, kind: u16, x: f64, y: f64) -> u64 {
+    let z = floor_at(g, x, y)
+    g.actors.push(make_monster(kind, x, y, z))
+    let index = g.actors.len() - 1
+    g.actors[index].angle = std.f64.atan2(g.player.y - y, g.player.x - x)
+    g.actors[index].target = TARGET_PLAYER
+    g.actors[index].ai = AI_CHASE
+    g.actors[index].reaction = 0.0
+    index
+}
+
+/// Put the player somewhere, on the floor and looking a way.
+fn put_player(mut g: Game, x: f64, y: f64, angle: f64) {
+    g.player.x = x
+    g.player.y = y
+    g.player.sector = sector_under(g.level, x, y)
+    g.player.z = g.level.sectors[g.player.sector.to_u64()].floor_h
+    g.player.angle = angle
+    g.player.vx = 0.0
+    g.player.vy = 0.0
+}
+
+/// A game on the first map with nobody in it and the player out in the open.
+fn empty_game(w: Wad) -> Game fails { std.sys.IoError } {
+    let g = fresh_game(w)?
+    g.actors.clear()
+    let (x, y) = open_spot(g)
+    put_player(mut g, x, y, 0.0)
+    g
+}
+
+/// Let the monsters act until the player is hurt, and say by how much.
+fn wait_for_pain(mut g: Game, tics: u64) -> i32 {
+    let before = g.player.health
+    for _ in 0..tics {
+        update_actors(mut g, TIC)
+        if g.player.health < before { break }
+    }
+    before - g.player.health
+}
+
+/// Stand the player in front of a line, facing it.
+fn face_line(mut g: Game, line: u32, away: f64) {
+    let ld = g.level.lines[line.to_u64()]
+    let v1 = g.level.vertices[ld.v1.to_u64()]
+    let v2 = g.level.vertices[ld.v2.to_u64()]
+    let len = std.f64.hypot(v2.x - v1.x, v2.y - v1.y)
+    let mx = (v1.x + v2.x) / 2.0
+    let my = (v1.y + v2.y) / 2.0
+    let x = mx + (v2.y - v1.y) / len * away
+    let y = my - (v2.x - v1.x) / len * away
+    put_player(mut g, x, y, std.f64.atan2(my - y, mx - x))
+}
+
+/// The first line with a special.
+fn line_with(g: Game, special: u16) -> u32 {
+    for i in 0..g.level.lines.len() { if g.level.lines[i].special == special { return i.to_u32() } }
+    NO_ID
+}
+
+/// A game on the first map that has a line with a special, with nobody in it.
+fn game_with(w: Wad, a: Assets, special: u16) -> Game fails { std.sys.IoError } {
+    for m in map_lumps(w) {
+        let .Some(l) = load_level(w, m.0) else { break }
+        bind_level(mut l, a)
+        let g = start_level(move l, m.0, new_player())
+        g.actors.clear()
+        if line_with(g, special) != NO_ID { return g }
+    }
+    fail std.sys.IoError { path: "assets/doom2.wad", kind: .NotFound }
+}
+
+/// The first sector with a tag.
+fn sector_with(g: Game, tag: u16) -> u64 {
+    for i in 0..g.level.sectors.len() { if g.level.sectors[i].tag == tag { return i } }
+    0xFFFFFFFF
+}
+
+
+test "the wad holds a whole game" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        assert w.lumps.len() > 2000
+        assert find_lump(w, "PLAYPAL").is_some()
+        assert find_lump(w, "TEXTURE1").is_some()
+        assert find_lump(w, "PNAMES").is_some()
+        assert map_lumps(w).len() == 32
+    }
+}
+
+test "the first map loads" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let l = load_first_map(w)?
+        assert l.name == "MAP01"
+        assert l.lines.len() > 100
+        assert l.sectors.len() > 10
+        assert l.vertices.len() > 100
+        let starts: u64 = 0
+        for t in l.things {
+            let k = t.kind
+            if k == 1 { starts += 1 }
+        }
+        assert starts == 1
+    }
+}
+
+test "the player starts inside a sector" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let l = load_first_map(w)?
+        let sx = 0.0
+        let sy = 0.0
+        let found = false
+        for t in l.things {
+            if t.kind == 1 {
+                sx = t.x
+                sy = t.y
+                found = true
+                break
+            }
+        }
+        assert found
+        assert sector_at(l, sx, sy).is_some()
+    }
+}
+
+test "the assets decode" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let a = build_assets(w)
+        assert a.palette.len() == 256
+        assert a.textures.len() > 400
+        assert a.flats.len() == 147
+        assert a.sprites.len() > 50
+        let wall = a.texture_ids.lookup("ASHWALL2")
+        assert wall.is_some()
+        let wid = wall.get()?
+        let t = a.textures[wid.to_u64()]
+        assert t.width == 64
+        assert t.height == 128
+        let sw = a.texture_ids.lookup("SW1EXIT")
+        assert sw.is_some()
+        let st = a.textures[sw.get()?.to_u64()]
+        assert st.width == 32
+        assert st.height == 72
+    }
+}
+
+test "a texture made of many patches is put together" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let a = build_assets(w)
+        let sw = a.texture_ids.lookup("SW1EXIT")
+        assert sw.is_some()
+        let st = a.textures[sw.get()?.to_u64()]
+        let lit: u64 = 0
+        let i: u64 = 0
+        while i < st.pixels.len() {
+            let px = st.pixels[i]
+            if px != 0 { lit += 1 }
+            i += 1
+        }
+        assert lit > 200
+    }
+}
+
+test "the sectors name flats that exist" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let a = build_assets(w)
+        let l = load_first_map(w)?
+        let missing: u64 = 0
+        for sec in l.sectors {
+            if a.flat_ids.lookup(sec.floor_tex.clone()).is_none() { missing += 1 }
+            if a.flat_ids.lookup(sec.ceil_tex.clone()).is_none() { missing += 1 }
+        }
+        assert missing == 0
+    }
+}
+
+test "the sides name textures that exist" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let a = build_assets(w)
+        let l = load_first_map(w)?
+        let missing: u64 = 0
+        for side in l.sides {
+            let m = upper(side.middle.clone())
+            let u = upper(side.upper.clone())
+            let l = upper(side.lower.clone())
+            if m != "-" && m != "" && a.texture_ids.lookup(m).is_none() { missing += 1 }
+            if u != "-" && u != "" && a.texture_ids.lookup(u).is_none() { missing += 1 }
+            if l != "-" && l != "" && a.texture_ids.lookup(l).is_none() { missing += 1 }
+        }
+        assert missing == 0
+    }
+}
+
+test "a monster has frames to walk with" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let a = build_assets(w)
+        let imp = a.sprite_ids.lookup("TROO")
+        assert imp.is_some()
+        let iid = imp.get()?
+        let set = a.sprites[iid.to_u64()]
+        assert set.frames.len() == 21
+        // seen from the front and from behind it is two different pictures
+        assert set.frames[0].patch[0] != set.frames[0].patch[4]
+        // and its left side is its right side in a mirror
+        assert set.frames[0].patch[2] == set.frames[0].patch[6]
+        assert set.frames[0].flip[2] != set.frames[0].flip[6]
+    }
+}
+
+test "the first map has an exit" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let l = load_first_map(w)?
+        let exits: u64 = 0
+        for ld in l.lines {
+            let sp = ld.special
+            if sp == 11 { exits += 1 }
+        }
+        assert exits >= 1
+    }
+}
+
+test "the cheat codes work" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let g = fresh_game(w)?
+        assert !g.player.god
+        type_cheat(mut g, 'I')
+        type_cheat(mut g, 'D')
+        type_cheat(mut g, 'D')
+        type_cheat(mut g, 'Q')
+        type_cheat(mut g, 'D')
+        assert g.player.god
+        type_cheat(mut g, 'I')
+        type_cheat(mut g, 'D')
+        type_cheat(mut g, 'D')
+        type_cheat(mut g, 'Q')
+        type_cheat(mut g, 'D')
+        assert !g.player.god
+    }
+}
+
+test "cheat codes do not mind lower case" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let g = fresh_game(w)?
+        type_cheat(mut g, 'i')
+        type_cheat(mut g, 'd')
+        type_cheat(mut g, 'd')
+        type_cheat(mut g, 'q')
+        type_cheat(mut g, 'd')
+        assert g.player.god
+    }
+}
+
+test "the all items cheat fills the player" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let g = fresh_game(w)?
+        type_cheat(mut g, 'I')
+        type_cheat(mut g, 'D')
+        type_cheat(mut g, 'K')
+        type_cheat(mut g, 'F')
+        type_cheat(mut g, 'A')
+        assert g.player.weapons == ALL_WEAPONS
+        assert g.player.keys == 63
+        assert g.player.health == 200
+        assert g.player.bullets == 200
+    }
+}
+
+test "the ammunition cheat refills the belts" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let g = fresh_game(w)?
+        type_cheat(mut g, 'I')
+        type_cheat(mut g, 'D')
+        type_cheat(mut g, 'A')
+        type_cheat(mut g, 'M')
+        type_cheat(mut g, 'M')
+        type_cheat(mut g, 'O')
+        assert g.player.bullets == 200
+        assert g.player.shells == 50
+        assert g.player.rockets == 50
+        assert g.player.cells == 300
+    }
+}
+
+test "the monsters can be turned off" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let g = fresh_game(w)?
+        type_cheat(mut g, 'N')
+        type_cheat(mut g, 'O')
+        type_cheat(mut g, 'M')
+        type_cheat(mut g, 'O')
+        type_cheat(mut g, 'N')
+        type_cheat(mut g, 'S')
+        type_cheat(mut g, 'T')
+        assert g.monsters_off
+    }
+}
+
+test "another key breaks the cheat" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let g = fresh_game(w)?
+        type_cheat(mut g, 'I')
+        type_cheat(mut g, 'D')
+        type_cheat(mut g, ' ')
+        type_cheat(mut g, 'D')
+        type_cheat(mut g, 'Q')
+        type_cheat(mut g, 'D')
+        assert !g.player.god
+    }
+}
+
+test "the kill cheat clears the monsters" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let g = fresh_game(w)?
+        let monsters: u64 = 0
+        for ac in g.actors {
+            if is_monster(ac.kind) { monsters += 1 }
+        }
+        assert monsters > 0
+        type_cheat(mut g, 'I')
+        type_cheat(mut g, 'D')
+        type_cheat(mut g, 'K')
+        type_cheat(mut g, 'I')
+        type_cheat(mut g, 'L')
+        type_cheat(mut g, 'L')
+        for ac in g.actors {
+            if is_monster(ac.kind) { assert ac.state == ACTOR_DEAD }
+        }
+    }
+}
+
+test "the exit switch ends the level" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let g = fresh_game(w)?
+        let line = line_with(g, 11)
+        assert line != NO_ID
+        face_line(mut g, line, 24.0)
+        use_thing(mut g)
+        assert g.finished
+    }
+}
+
+test "a door opens when it is used" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let g = fresh_game(w)?
+        let line = line_with(g, 1)
+        assert line != NO_ID
+        // the sector behind the line is the one that moves
+        let door = g.level.lines[line.to_u64()].back_sector.to_u64()
+        let shut = g.level.sectors[door].ceil_h
+        g.actors.clear()
+        face_line(mut g, line, 40.0)
+        use_thing(mut g)
+        assert g.movers.len() == 1
+        for _ in 0u64..70 { update_movers(mut g, TIC) }
+        assert g.level.sectors[door].ceil_h > shut + 50.0
+        // and shuts again by itself
+        for _ in 0u64..300 { update_movers(mut g, TIC) }
+        assert g.level.sectors[door].ceil_h == shut
+        assert g.movers.len() == 0
+    }
+}
+
+test "every cheat code does its own thing" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let g = fresh_game(w)?
+        type_cheat(mut g, 'I')
+        type_cheat(mut g, 'D')
+        type_cheat(mut g, 'B')
+        type_cheat(mut g, 'E')
+        type_cheat(mut g, 'H')
+        type_cheat(mut g, 'O')
+        type_cheat(mut g, 'L')
+        type_cheat(mut g, 'D')
+        assert g.player.weapons == ALL_WEAPONS
+        assert g.player.keys == 63
+
+        let g2 = fresh_game(w)?
+        type_cheat(mut g2, 'I')
+        type_cheat(mut g2, 'D')
+        type_cheat(mut g2, 'D')
+        type_cheat(mut g2, 'A')
+        type_cheat(mut g2, 'V')
+        type_cheat(mut g2, 'I')
+        assert g2.player.keys == 63
+
+        let g3 = fresh_game(w)?
+        type_cheat(mut g3, 'I')
+        type_cheat(mut g3, 'D')
+        type_cheat(mut g3, 'B')
+        type_cheat(mut g3, 'F')
+        type_cheat(mut g3, 'G')
+        assert g3.player.next_weapon == WEAPON_BFG
+
+        let g4 = fresh_game(w)?
+        type_cheat(mut g4, 'I')
+        type_cheat(mut g4, 'D')
+        type_cheat(mut g4, 'S')
+        type_cheat(mut g4, 'P')
+        type_cheat(mut g4, 'I')
+        type_cheat(mut g4, 'S')
+        assert g4.player.next_weapon == WEAPON_CHAINSAW
+
+        let g5 = fresh_game(w)?
+        type_cheat(mut g5, 'N')
+        type_cheat(mut g5, 'O')
+        type_cheat(mut g5, 'T')
+        type_cheat(mut g5, 'A')
+        type_cheat(mut g5, 'R')
+        type_cheat(mut g5, 'G')
+        type_cheat(mut g5, 'E')
+        type_cheat(mut g5, 'T')
+        assert g5.targets_off
+
+        let g6 = fresh_game(w)?
+        type_cheat(mut g6, 'I')
+        type_cheat(mut g6, 'D')
+        type_cheat(mut g6, 'F')
+        type_cheat(mut g6, 'R')
+        type_cheat(mut g6, 'A')
+        type_cheat(mut g6, 'M')
+        type_cheat(mut g6, 'E')
+        assert g6.light_level == 32
+
+        let g7 = fresh_game(w)?
+        type_cheat(mut g7, 'I')
+        type_cheat(mut g7, 'D')
+        type_cheat(mut g7, 'M')
+        type_cheat(mut g7, 'Y')
+        type_cheat(mut g7, 'P')
+        type_cheat(mut g7, 'O')
+        type_cheat(mut g7, 'S')
+        assert g7.message.len() > 5
+    }
+}
+
+test "the pistol kills a monster" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let g = empty_game(w)?
+        let (mx, my) = clear_spot(g, 120.0)
+        let index = place_awake(mut g, 3004, mx, my)
+        g.monsters_off = true
+        g.player.lowered = 0.0
+        g.player.angle = std.f64.atan2(my - g.player.y, mx - g.player.x)
+        for _ in 0u64..200 { weapon_tic(mut g, true); if g.kills > 0 { break } }
+        assert g.actors[index].state == ACTOR_DEAD
+        assert g.kills == 1
+        assert g.player.bullets < 50
+        // it leaves its clip behind
+        assert count_kind(g, 2007) == 1
+    }
+}
+
+test "the player cannot walk through a wall" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let g = empty_game(w)?
+        // walk into every solid wall of the map, from its front
+        let tried: u64 = 0
+        for i in 0..g.level.lines.len() {
+            let ld = g.level.lines[i]
+            if ld.back_sector >= 0 || std.f64.hypot(ld.max_x - ld.min_x, ld.max_y - ld.min_y) < 64.0 { continue }
+            face_line(mut g, i.to_u32(), 24.0)
+            let (sx, sy) = (g.player.x, g.player.y)
+            if sector_at(g.level, sx, sy).is_none() { continue }
+            for _ in 0u64..35 { move_player(mut g, Cmd { forward: 1.0, run: true }) }
+            assert on_front(g.level, i.to_u32(), g.player.x, g.player.y)
+            assert sector_at(g.level, g.player.x, g.player.y).is_some()
+            tried += 1
+        }
+        assert tried > 50
+    }
+}
+
+test "a weapon is only drawn when it is carried" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let g = fresh_game(w)?
+        select_weapon(mut g, WEAPON_ROCKET)
+        assert g.player.next_weapon == WEAPON_PISTOL
+        give_weapon(mut g, WEAPON_ROCKET)
+        select_weapon(mut g, WEAPON_ROCKET)
+        assert g.player.next_weapon == WEAPON_ROCKET
+        // it takes a moment to bring it up
+        for _ in 0u64..40 { weapon_tic(mut g, false) }
+        assert g.player.weapon == WEAPON_ROCKET
+        assert g.player.lowered == 0.0
+    }
+}
+
+test "the status bar is drawn" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let a = build_assets(w)
+        let g = fresh_game(w)?
+        let fb = new_frame(320, 1)
+        draw_bar(mut fb, a, g)
+        let full = fb.pixels.clone()
+        g.player.health = 37
+        draw_bar(mut fb, a, g)
+        let changed: u64 = 0
+        for i in 0..full.len() {
+            if full[i] != fb.pixels[i] { assert i >= 168 * 320; changed += 1 }
+        }
+        assert changed > 50
+    }
+}
+
+test "a monster sprite can be drawn" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let a = build_assets(w)
+        let g = empty_game(w)?
+        bind_level(mut g.level, a)
+        let (mx, my) = clear_spot(g, 120.0)
+        g.player.angle = std.f64.atan2(my - g.player.y, mx - g.player.x)
+        let without = new_frame(320, 1)
+        draw_world(mut without, a, g)
+        g.actors.push(make_monster(3001, mx, my, floor_at(g, mx, my)))
+        let with = new_frame(320, 1)
+        draw_world(mut with, a, g)
+        let changed: u64 = 0
+        for i in 0..with.pixels.len() { if with.pixels[i] != without.pixels[i] { changed += 1 } }
+        assert changed > 300
+    }
+}
+
+test "the frame comes out of the renderer" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let a = build_assets(w)
+        // from every start of the game, every pixel of the view gets drawn
+        for m in map_lumps(w) {
+            let l = bound_map(w, a, m.1)?
+            for t in l.things {
+                if t.kind != 1 { continue }
+                let z = l.sectors[sector_under(l, t.x, t.y).to_u64()].floor_h + EYE_HEIGHT
+                for turn in 0u64..4 {
+                    let cam = plain_camera(t.x, t.y, z, turn.to_f64() * 1.5708)
+                    cam.sky = a.texture_ids.lookup("SKY1") ?? NO_ID
+                    let fb = new_frame(320, 1)
+                    clear_frame(mut fb, 255)
+                    render_view(mut fb, a, l, cam)
+                    let holes: u64 = 0
+                    for i in 0..fb.w * fb.view_h { if fb.pixels[i] == 255 { holes += 1 } }
+                    assert holes < 200
+                }
+            }
+        }
+    }
+}
+
+test "the monster table holds every Doom II monster" {
+    provide { std.sys.Host } {
+        let i: u64 = 0
+        while i < ALL_MONSTERS.len() {
+            let kind = ALL_MONSTERS[i]
+            let info = monster_info(kind)
+            assert is_monster(kind)
+            assert info.name != ""
+            assert info.sprite != ""
+            assert info.health > 0
+            assert info.speed > 0
+            assert info.radius > 0.0
+            assert info.height > 0.0
+            assert info.attack != ATTACK_NONE
+            assert info.pain_chance > 0
+            assert info.mass > 0
+            i += 1
+        }
+        assert ALL_MONSTERS.len() == 17
+        assert !is_monster(2001)
+        assert !is_monster(1)
+        assert !is_monster(3007)
+    }
+}
+
+test "the monster numbers are Doom's numbers" {
+    provide { std.sys.Host } {
+        let imp = monster_info(3001)
+        assert imp.name == "Imp"
+        assert imp.health == 60
+        assert imp.speed == 8
+        assert imp.radius == 20.0
+        assert imp.height == 56.0
+        assert imp.pain_chance == 200
+        assert imp.attack == (ATTACK_MELEE | ATTACK_MISSILE)
+        assert imp.melee_min == 3
+        assert imp.melee_max == 24
+        let demon = monster_info(3002)
+        assert demon.name == "Demon"
+        assert demon.health == 150
+        assert demon.speed == 10
+        assert demon.radius == 30.0
+        assert demon.pain_chance == 180
+        assert demon.attack == ATTACK_MELEE
+        assert demon.melee_min == 4
+        assert demon.melee_max == 40
+        let baron = monster_info(3003)
+        assert baron.name == "Baron of Hell"
+        assert baron.health == 1000
+        assert baron.pain_chance == 50
+        assert baron.radius == 24.0
+        assert baron.height == 64.0
+        assert baron.missile == MISSILE_BARON
+        let zombieman = monster_info(3004)
+        assert zombieman.name == "Former Human"
+        assert zombieman.health == 20
+        assert zombieman.shots == 1
+        assert zombieman.attack == ATTACK_HITSCAN
+        let caco = monster_info(3005)
+        assert caco.name == "Cacodemon"
+        assert caco.health == 400
+        assert caco.radius == 31.0
+        assert caco.pain_chance == 128
+        assert caco.flying
+        let soul = monster_info(3006)
+        assert soul.name == "Lost Soul"
+        assert soul.health == 100
+        assert soul.radius == 16.0
+        assert soul.pain_chance == 256
+        assert soul.attack == ATTACK_SKULL
+        let spider = monster_info(7)
+        assert spider.name == "Spiderdemon"
+        assert spider.health == 3000
+        assert spider.speed == 12
+        assert spider.radius == 128.0
+        assert spider.height == 100.0
+        assert spider.shots == 3
+        let shotgun = monster_info(9)
+        assert shotgun.name == "Shotgun Guy"
+        assert shotgun.health == 30
+        assert shotgun.shots == 3
+        let cyber = monster_info(16)
+        assert cyber.name == "Cyberdemon"
+        assert cyber.health == 4000
+        assert cyber.speed == 16
+        assert cyber.radius == 40.0
+        assert cyber.height == 110.0
+        assert cyber.pain_chance == 20
+        assert cyber.missile_count == 3
+        let shadow = monster_info(58)
+        assert shadow.health == 150
+        assert shadow.speed == 10
+        let vile = monster_info(64)
+        assert vile.name == "Arch-Vile"
+        assert vile.health == 700
+        assert vile.speed == 15
+        assert vile.pain_chance == 10
+        assert vile.attack == ATTACK_FIRE
+        assert vile.special == SPECIAL_ARCHVILE
+        let chaingun = monster_info(65)
+        assert chaingun.name == "Heavy Weapon Dude"
+        assert chaingun.health == 70
+        assert chaingun.shots == 1
+        assert chaingun.refire == 40
+        let revenant = monster_info(66)
+        assert revenant.name == "Revenant"
+        assert revenant.health == 300
+        assert revenant.speed == 10
+        assert revenant.pain_chance == 100
+        assert revenant.missile == MISSILE_TRACER
+        let mancubus = monster_info(67)
+        assert mancubus.name == "Mancubus"
+        assert mancubus.health == 600
+        assert mancubus.radius == 48.0
+        assert mancubus.height == 64.0
+        assert mancubus.missile_count == 6
+        let arachnotron = monster_info(68)
+        assert arachnotron.name == "Arachnotron"
+        assert arachnotron.health == 500
+        assert arachnotron.speed == 12
+        assert arachnotron.radius == 64.0
+        assert arachnotron.missile == MISSILE_ARACHNOTRON
+        let knight = monster_info(69)
+        assert knight.name == "Hell Knight"
+        assert knight.health == 500
+        assert knight.radius == 24.0
+        assert knight.height == 64.0
+        assert knight.pain_chance == 50
+        let pain = monster_info(71)
+        assert pain.name == "Pain Elemental"
+        assert pain.health == 400
+        assert pain.radius == 31.0
+        assert pain.pain_chance == 128
+        assert pain.attack == ATTACK_SOUL
+        assert pain.special == SPECIAL_PAIN_ELEMENTAL
+    }
+}
+
+test "the projectile table holds Doom's projectiles" {
+    provide { std.sys.Host } {
+        let ball = missile_info(MISSILE_FIREBALL)
+        assert ball.damage == 3
+        assert ball.speed == 10.0
+        assert ball.sprite == "BAL1"
+        let caco = missile_info(MISSILE_CACODEMON)
+        assert caco.damage == 5
+        let baron = missile_info(MISSILE_BARON)
+        assert baron.damage == 8
+        assert baron.speed == 15.0
+        let rocket = missile_info(MISSILE_ROCKET)
+        assert rocket.damage == 20
+        assert rocket.speed == 20.0
+        let fat = missile_info(MISSILE_MANCUBUS)
+        assert fat.damage == 8
+        let plasma = missile_info(MISSILE_PLASMA)
+        assert plasma.damage == 5
+        assert plasma.speed == 25.0
+        let arach = missile_info(MISSILE_ARACHNOTRON)
+        assert arach.damage == 5
+        let tracer = missile_info(MISSILE_TRACER)
+        assert tracer.damage == 10
+        assert tracer.homing
+        let fire = missile_info(MISSILE_HELLFIRE)
+        assert fire.damage == 20
+    }
+}
+
+test "every monster notices the player and comes for them" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let i: u64 = 0
+        while i < ALL_MONSTERS.len() {
+            let kind = ALL_MONSTERS[i]
+            let g = empty_game(w)?
+            let (ox, oy) = open_spot(g)
+            g.player.x = ox
+            g.player.y = oy
+            let floor = match sector_at(g.level, ox, oy) { .Some(v) => g.level.sectors[v.to_u64()].floor_h, .None => 0.0 }
+            g.player.z = floor
+            let away: f64 = 120.0
+            if kind == 66 { away = 250.0 }
+            let (mx, my) = clear_spot(g, away)
+            g.actors.push(make_monster(kind, mx, my, floor_at(g, mx, my)))
+            let index = g.actors.len() - 1
+            g.actors[index].angle = std.f64.atan2(g.player.y - my, g.player.x - mx)
+            // no room on this map is wide enough for a whole spiderdemon
+            if kind == 7 { g.actors[index].radius = 30.0 }
+            // it must notice the player
+            let woke = false
+            let frame: u64 = 0
+            while frame < 30 {
+                update_actors(mut g, 0.05)
+                if g.actors[index].ai != AI_IDLE { woke = true; break }
+                frame += 1
+            }
+            assert woke
+            assert g.actors[index].target == TARGET_PLAYER
+            // and it must come for them
+            g.actors[index].attack = ATTACK_NONE
+            g.actors[index].ai = AI_CHASE
+            let start = actor_dist(g, index)
+            let step: u64 = 0
+            while step < 20 {
+                update_actors(mut g, 0.05)
+                step += 1
+            }
+            assert actor_dist(g, index) < start
+            i += 1
+        }
+    }
+}
+
+test "every monster that claws hurts the player" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        for kind in CLAW_MONSTERS {
+            let info = monster_info(kind)
+            let g = empty_game(w)?
+            let (mx, my) = clear_spot(g, 50.0)
+            place_awake(mut g, kind, mx, my)
+            let lost = wait_for_pain(mut g, 200)
+            assert lost >= info.melee_min
+            assert lost <= info.melee_max
+        }
+    }
+}
+
+test "every monster with a gun shoots the player" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        for kind in GUN_MONSTERS {
+            let info = monster_info(kind)
+            let g = empty_game(w)?
+            let (mx, my) = clear_spot(g, 120.0)
+            place_awake(mut g, kind, mx, my)
+            let lost = wait_for_pain(mut g, 700)
+            assert lost >= 3
+            assert lost <= 15 * info.shots
+        }
+    }
+}
+
+test "every monster that throws something throws it" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        for kind in MISSILE_MONSTERS {
+            let info = monster_info(kind)
+            let g = empty_game(w)?
+            let (mx, my) = clear_spot(g, 210.0)
+            let index = place_awake(mut g, kind, mx, my)
+            g.actors[index].attack = ATTACK_MISSILE
+            let thrown = false
+            for _ in 0u64..350 {
+                update_actors(mut g, TIC)
+                for ac in g.actors { if ac.missile == info.missile && ac.sprite == missile_info(info.missile).sprite { thrown = true } }
+                if g.player.health < 100 { break }
+            }
+            assert thrown
+            assert g.player.health < 100
+        }
+    }
+}
+
+test "the mancubus throws six rockets" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let g = empty_game(w)?
+        g.player.god = true
+        let (mx, my) = clear_spot(g, 120.0)
+        let index = place_awake(mut g, 67, mx, my)
+        for _ in 0u64..350 { update_actors(mut g, TIC); if g.actors[index].ai == AI_ATTACK { break } }
+        // one after another, not all at once
+        for _ in 0u64..350 { update_actors(mut g, TIC); if g.thrown > 0 { break } }
+        assert g.thrown < 6
+        for _ in 0u64..350 { if g.actors[index].ai != AI_ATTACK { break }; update_actors(mut g, TIC) }
+        assert g.thrown == 6
+    }
+}
+
+test "the cyberdemon throws three rockets" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let g = empty_game(w)?
+        g.player.god = true
+        let (mx, my) = clear_spot(g, 120.0)
+        let index = place_awake(mut g, 16, mx, my)
+        for _ in 0u64..350 { update_actors(mut g, TIC); if g.actors[index].ai == AI_ATTACK { break } }
+        // one after another, not all at once
+        for _ in 0u64..350 { update_actors(mut g, TIC); if g.thrown > 0 { break } }
+        assert g.thrown < 3
+        for _ in 0u64..350 { if g.actors[index].ai != AI_ATTACK { break }; update_actors(mut g, TIC) }
+        assert g.thrown == 3
+    }
+}
+
+test "the pain elemental throws out a lost soul" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let g = empty_game(w)?
+        let (mx, my) = clear_spot(g, 200.0)
+        place_awake(mut g, 71, mx, my)
+        for _ in 0u64..350 { update_actors(mut g, TIC); if count_kind(g, 3006) > 0 { break } }
+        assert count_kind(g, 3006) == 1
+    }
+}
+
+test "the pain elemental bursts into three souls when it dies" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let g = empty_game(w)?
+        // out in the open, where there is room for them
+        let index = place_awake(mut g, 71, g.player.x, g.player.y)
+        damage_actor(mut g, index, 1000, TARGET_PLAYER)
+        assert g.actors[index].state == ACTOR_DEAD
+        assert count_kind(g, 3006) == 3
+    }
+}
+
+test "the arch-vile raises the dead" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let g = empty_game(w)?
+        g.player.god = true
+        let (mx, my) = clear_spot(g, 120.0)
+        g.actors.push(make_monster(3004, mx, my, floor_at(g, mx, my)))
+        let corpse = g.actors.len() - 1
+        damage_actor(mut g, corpse, 20, TARGET_PLAYER)
+        assert g.actors[corpse].state == ACTOR_DEAD
+        // it has to lie down first
+        for _ in 0u64..35 { update_actors(mut g, TIC) }
+        let vile = place_awake(mut g, 64, mx, my)
+        g.actors[vile].attack_timer = 5.0
+        for _ in 0u64..10 { update_actors(mut g, TIC) }
+        assert g.actors[corpse].state != ACTOR_DEAD
+        assert g.actors[corpse].health == 20
+        assert g.actors[corpse].target == TARGET_PLAYER
+    }
+}
+
+test "the arch-vile calls up fire" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let g = empty_game(w)?
+        let (mx, my) = clear_spot(g, 200.0)
+        place_awake(mut g, 64, mx, my)
+        let fire = false
+        for _ in 0u64..700 {
+            update_actors(mut g, TIC)
+            for ac in g.actors { if ac.missile == MISSILE_HELLFIRE { fire = true } }
+            if g.player.health < 100 { break }
+        }
+        assert fire
+        assert g.player.health < 100
+    }
+}
+
+test "the lost soul flies at the player" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let g = empty_game(w)?
+        let (mx, my) = clear_spot(g, 200.0)
+        place_awake(mut g, 3006, mx, my)
+        let lost = wait_for_pain(mut g, 350)
+        assert lost >= 3
+        assert lost <= 24
+    }
+}
+
+test "the revenant throws a missile that homes in" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let g = empty_game(w)?
+        let (x, y) = clear_spot(g, 120.0)
+        // thrown well wide of the player, it turns towards them
+        let want = std.f64.atan2(g.player.y - y, g.player.x - x)
+        let i = launch(mut g, MISSILE_TRACER, x, y, g.player.z + 32.0, want + 1.0, 0.0, TARGET_NONE, TARGET_PLAYER)
+        update_actors(mut g, TIC)
+        update_actors(mut g, TIC)
+        assert g.actors[i].angle < want + 1.0
+        assert missile_info(MISSILE_TRACER).homing
+    }
+}
+
+test "a monster that is hit goes into pain" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let g = fresh_game(w)?
+        let (mx, my) = clear_spot(g, 120.0)
+        let index = place_awake(mut g, 3006, mx, my)
+        damage_actor(mut g, index, 1, TARGET_PLAYER)
+        assert g.actors[index].ai == AI_PAIN
+        assert g.actors[index].pain_timer > 0.0
+    }
+}
+
+test "a monster turns on the one that hit it" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let g = fresh_game(w)?
+        let (mx, my) = clear_spot(g, 120.0)
+        g.actors.push(make_monster(3001, mx, my, floor_at(g, mx, my)))
+        let imp = g.actors.len() - 1
+        g.actors.push(make_monster(3002, mx + 40.0, my, floor_at(g, mx + 40.0, my)))
+        let demon = g.actors.len() - 1
+        damage_actor(mut g, demon, 5, imp.to_i64())
+        assert g.actors[demon].target == imp.to_i64()
+    }
+}
+
+test "the baron and the hell knight do not fight each other" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let g = fresh_game(w)?
+        let (mx, my) = clear_spot(g, 120.0)
+        g.actors.push(make_monster(3003, mx, my, floor_at(g, mx, my)))
+        let baron = g.actors.len() - 1
+        g.actors.push(make_monster(69, mx + 40.0, my, floor_at(g, mx + 40.0, my)))
+        let knight = g.actors.len() - 1
+        damage_actor(mut g, knight, 5, baron.to_i64())
+        assert g.actors[knight].target != baron.to_i64()
+    }
+}
+
+test "armour soaks up the damage" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let g = fresh_game(w)?
+        g.player.armor = 100
+        g.player.armor_type = 1
+        hurt_player(mut g, 30)
+        assert g.player.armor == 90
+        assert g.player.health == 80
+    }
+}
+
+test "blue armour soaks up half the damage" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let g = fresh_game(w)?
+        g.player.armor = 100
+        g.player.armor_type = 2
+        hurt_player(mut g, 30)
+        assert g.player.armor == 85
+        assert g.player.health == 85
+    }
+}
+
+test "without armour the whole damage goes to health" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let g = fresh_game(w)?
+        hurt_player(mut g, 30)
+        assert g.player.health == 70
+        assert g.player.armor == 0
+    }
+}
+
+test "the chainsaw cheat works" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let g = fresh_game(w)?
+        type_cheat(mut g, 'I')
+        type_cheat(mut g, 'D')
+        type_cheat(mut g, 'C')
+        type_cheat(mut g, 'H')
+        type_cheat(mut g, 'O')
+        type_cheat(mut g, 'P')
+        type_cheat(mut g, 'P')
+        type_cheat(mut g, 'E')
+        type_cheat(mut g, 'R')
+        assert g.player.next_weapon == WEAPON_CHAINSAW
+        assert g.message == "CHAINSAW"
+    }
+}
+
+test "a cheat code keeps the letters it needs" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let g = fresh_game(w)?
+        type_cheat(mut g, 'I')
+        type_cheat(mut g, 'D')
+        assert g.cheat_len == 2
+        assert g.cheat[0] == 73
+        assert g.cheat[1] == 68
+        assert cheat_possible(g.cheat, g.cheat_len)
+    }
+}
+
+test "a letter that cannot be a cheat clears the letters" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let g = fresh_game(w)?
+        type_cheat(mut g, 'I')
+        type_cheat(mut g, 'Z')
+        assert g.cheat_len == 0
+    }
+}
+
+test "the letters know what could still be a cheat" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let g = fresh_game(w)?
+        type_cheat(mut g, 'N')
+        assert cheat_possible(g.cheat, g.cheat_len)
+        type_cheat(mut g, 'O')
+        assert cheat_possible(g.cheat, g.cheat_len)
+        type_cheat(mut g, 'Z')
+        assert g.cheat_len == 0
+        assert !cheat_possible(g.cheat, 1)
+    }
+}test "the view is not a mirror image" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let a = build_assets(w)
+        let g = empty_game(w)?
+        bind_level(mut g.level, a)
+        // a thing a little to the left of where the player looks is on the left
+        let (mx, my) = clear_spot(g, 120.0)
+        g.player.angle = std.f64.atan2(my - g.player.y, mx - g.player.x) - 0.3
+        let without = new_frame(320, 1)
+        draw_world(mut without, a, g)
+        g.actors.push(make_monster(3001, mx, my, floor_at(g, mx, my)))
+        let with = new_frame(320, 1)
+        draw_world(mut with, a, g)
+        let (left, right): (u64, u64) = (0, 0)
+        for i in 0..with.pixels.len() {
+            if with.pixels[i] == without.pixels[i] { continue }
+            if i % 320 < 160 { left += 1 } else { right += 1 }
+        }
+        assert left > 300
+        assert right == 0
+    }
+}
+
+test "a locked door wants its key" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let a = build_assets(w)
+        let g = game_with(w, a, 28)?
+        let line = line_with(g, 28)
+        face_line(mut g, line, 40.0)
+        use_thing(mut g)
+        assert g.movers.len() == 0
+        assert g.message.contains("red key")
+        g.player.keys = KEY_RED
+        use_thing(mut g)
+        assert g.movers.len() == 1
+    }
+}
+
+test "a lift goes down, waits and comes back" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let a = build_assets(w)
+        let g = game_with(w, a, 62)?
+        let line = line_with(g, 62)
+        let s = sector_with(g, g.level.lines[line.to_u64()].tag)
+        let up = g.level.sectors[s].floor_h
+        assert run_line(mut g, line, TARGET_PLAYER)
+        let low = up
+        for _ in 0u64..400 { update_movers(mut g, TIC); low = std.f64.min(low, g.level.sectors[s].floor_h) }
+        assert low < up
+        assert g.level.sectors[s].floor_h == up
+        assert g.movers.len() == 0
+    }
+}
+
+test "a teleporter takes the player to its landing" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let a = build_assets(w)
+        let tried: u64 = 0
+        for m in map_lumps(w) {
+            let l = bound_map(w, a, m.1)?
+            let g = start_level(move l, m.0, new_player())
+            let line = line_with(g, 97)
+            if line == NO_ID { continue }
+            g.actors.clear()
+            let tag = g.level.lines[line.to_u64()].tag
+            if !run_line(mut g, line, TARGET_PLAYER) { continue }
+            assert g.level.sectors[sector_under(g.level, g.player.x, g.player.y).to_u64()].tag == tag
+            tried += 1
+        }
+        assert tried > 10
+    }
+}
+
+test "every line special in the game is understood" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        for m in map_lumps(w) {
+            let .Some(l) = load_level(w, m.0) else { assert false; return }
+            for ld in l.lines {
+                // 48 only scrolls its wall
+                if ld.special == 0 || ld.special == 48 { continue }
+                assert line_rule(ld.special).by != 0
+            }
+        }
+    }
+}
+
+test "every thing in the game has a picture" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let a = build_assets(w)
+        for m in map_lumps(w) {
+            let .Some(l) = load_level(w, m.0) else { assert false; return }
+            for t in l.things {
+                // starts, landings, the cube thrower and its targets show nothing
+                if t.kind <= 4 || t.kind == 11 || t.kind == 14 || t.kind == 87 || t.kind == 89 { continue }
+                let sprite = if is_monster(t.kind) { monster_info(t.kind).sprite.clone() } else { thing_info(t.kind).sprite.clone() }
+                assert a.sprite_ids.lookup(sprite).is_some()
+            }
+        }
+    }
+}
+
+test "a switch changes its face" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let a = build_assets(w)
+        let l = bound_map(w, a, "MAP02")?
+        assert l.switches.len() > 10
+        let g = start_level(move l, 0, new_player())
+        let found = false
+        for i in 0..g.level.lines.len() {
+            let ld = g.level.lines[i]
+            if line_rule(ld.special).by != BY_USE || line_rule(ld.special).deed is .Exit { continue }
+            let side = ld.front.to_u64()
+            let before = (g.level.sides[side].upper_id, g.level.sides[side].middle_id, g.level.sides[side].lower_id)
+            g.player.keys = 63
+            press_line(mut g, i.to_u32())
+            if (g.level.sides[side].upper_id, g.level.sides[side].middle_id, g.level.sides[side].lower_id) != before { found = true }
+        }
+        assert found
+    }
+}
+
+test "every map can be played for a while" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let a = build_assets(w)
+        for m in map_lumps(w) {
+            let l = bound_map(w, a, m.1)?
+            let g = start_level_at(move l, m.0, new_player(), 4)
+            give_all_weapons(mut g)
+            let _ = play_demo(mut g, 350)
+            let fb = new_frame(320, 1)
+            draw_game(mut fb, a, mut g, 0.0)
+            assert g.tic > 0
+        }
+    }
+}
+
+test "the keys are understood" {
+    provide { std.sys.Host } {
+        let input = new_input()
+        for b in std.bytes.of_str("w\u{1b}[97;1:3u\u{1b}[1;2A\u{1b}[32;1:2u\u{1b}_Gi=1;OK\u{1b}\\\u{1b}[?11u\u{1b}[?62c") { input.buf.push(b) }
+        assert next_event(mut input) == Event.Down { code: 119, again: false, shift: false, ctrl: false }
+        assert next_event(mut input) == Event.Up { code: 97 }
+        assert next_event(mut input) == Event.Down { code: KEY_UP, again: false, shift: true, ctrl: false }
+        assert next_event(mut input) == Event.Down { code: 32, again: true, shift: false, ctrl: false }
+        assert next_event(mut input) == Event.Graphics { ok: true }
+        assert next_event(mut input) == Event.Keyboard
+        assert next_event(mut input) == Event.Attributes
+        assert next_event(mut input) == Event.Nothing
+    }
+}
+
+test "the animation scripts keep time" {
+    provide { std.sys.Host } {
+        assert script_at("E10 F8!* E", 0.0).frame == 4
+        assert script_at("E10 F8!* E", 10.0).frame == 5
+        assert script_at("E10 F8!* E", 10.0).bright
+        assert script_at("E10 F8!* E", 500.0).done
+        assert !script_at("E10 F8!* E", 500.0).over
+        assert script_at("E10 F8", 18.0).over
+        assert script_shots("E10 F8!* E", 9.0, 10.0) == 0
+        assert script_shots("E10 F8!* E", 10.0, 11.0) == 1
+    }
+}
+
+test "the screen melts from one picture into the next" {
+    provide { std.sys.Host } {
+        for seed in [0u64, 7, 1798000000] {
+            let fb = new_frame(426, 2)
+            clear_frame(mut fb, 1)
+            let m = start_melt(fb, seed)
+            let steps: u64 = 0
+            let mixed = false
+            loop {
+                clear_frame(mut fb, 2)
+                if !melt_step(mut m, mut fb) { break }
+                if fb.pixels[0] != fb.pixels[fb.pixels.len() - 1] { mixed = true }
+                steps += 1
+            }
+            assert mixed
+            assert steps > 10
+            assert steps < 60
+            for i in 0..fb.pixels.len() { assert fb.pixels[i] == 2 }
+        }
+    }
+}
+
+test "the levels follow each other as in Doom II" {
+    provide { std.sys.Host } {
+        assert next_level("MAP01", false, 32) == 1
+        assert next_level("MAP15", false, 32) == 15
+        assert next_level("MAP15", true, 32) == 30
+        assert next_level("MAP31", false, 32) == 15
+        assert next_level("MAP31", true, 32) == 31
+        assert next_level("MAP32", false, 32) == 15
+        assert next_level("MAP30", false, 32) == 0
+    }
+}
+
+test "the pages between the levels are drawn" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let a = build_assets(w)
+        let g = fresh_game(w)?
+        for zoom in 1u64..4 {
+            let fb = new_frame(426 * zoom, zoom)
+            draw_title(mut fb, a, 3)
+            assert count_lit(fb) > fb.pixels.len() / 3
+            draw_intermission(mut fb, a, g, 100)
+            assert count_lit(fb) > fb.pixels.len() / 3
+            draw_game(mut fb, a, mut g, 0.2)
+        }
+    }
+}
+
+/// Give the terminal's input some bytes.
+fn feed(mut input: Input, text: str) { for b in std.bytes.of_str(text) { input.buf.push(b) } }
+
+test "the mouse is understood" {
+    provide { std.sys.Host } {
+        let input = new_input()
+        feed(mut input, "\u{1b}[<35;120;44M\u{1b}[<0;7;8m\u{1b}[<35;-5;9M\u{1b}[?1016;2$$y\u{1b}[?1016;0$$y\u{1b}[O\u{1b}[I")
+        assert next_event(mut input) == Event.Mouse { code: 35, x: 120, y: 44, down: true }
+        assert next_event(mut input) == Event.Mouse { code: 0, x: 7, y: 8, down: false }
+        assert next_event(mut input) == Event.Mouse { code: 35, x: 0, y: 9, down: true }
+        assert next_event(mut input) == Event.Mode { code: 1016, known: true }
+        assert next_event(mut input) == Event.Mode { code: 1016, known: false }
+        assert next_event(mut input) == Event.Focus { here: false }
+        assert next_event(mut input) == Event.Focus { here: true }
+        assert next_event(mut input) == Event.Nothing
+    }
+}
+
+test "a message cut in two is not taken for keys" {
+    provide { std.sys.Host } {
+        let whole = "\u{1b}[<35;120;44M"
+        for cut in 1..whole.len() {
+            let input = new_input()
+            feed(mut input, whole[0..cut])
+            assert next_event(mut input) == Event.Nothing
+            feed(mut input, whole[cut..whole.len()])
+            assert next_event(mut input) == Event.Mouse { code: 35, x: 120, y: 44, down: true }
+            assert next_event(mut input) == Event.Nothing
+        }
+        // but an escape with nothing after it is the escape key
+        let input = new_input()
+        feed(mut input, "\u{1b}")
+        assert next_event(mut input) == Event.Nothing
+        assert next_event(mut input) == Event.Down { code: 27, again: false, shift: false, ctrl: false }
+    }
+}
+
+test "the mouse turns the player and shoots" {
+    provide { std.sys.Host } {
+        let m = new_mouse(1.0, true)
+        fit_mouse(mut m, (100, 50, 1000, 800))
+        // the first place only says where the pointer is
+        assert mouse_event(mut m, 35, 500, 400, true) == Click.Nothing
+        assert m.turn == 0.0
+        // to the right and up
+        mouse_event(mut m, 35, 600, 300, true)
+        let cmd = Cmd {}
+        mouse_cmd(mut m, mut cmd)
+        assert cmd.mouse_turn < -0.3
+        assert cmd.mouse_look > 0.1
+        assert !cmd.fire
+        // it is only handed over once
+        let still = Cmd {}
+        mouse_cmd(mut m, mut still)
+        assert still.mouse_turn == 0.0
+        // the button holds the trigger until it is let go
+        assert mouse_event(mut m, 0, 600, 300, true) == Click.Fire
+        mouse_event(mut m, 32, 610, 300, true)
+        assert m.fire
+        mouse_event(mut m, 0, 610, 300, false)
+        assert !m.fire
+        assert mouse_event(mut m, 2, 610, 300, true) == Click.Use
+        assert mouse_event(mut m, 64, 610, 300, true) == Click.WheelUp
+        assert mouse_event(mut m, 65, 610, 300, true) == Click.WheelDown
+        // coming back in on the other side is not a turn, but the edge is one
+        rest_mouse(mut m)
+        mouse_event(mut m, 35, 990, 300, true)
+        mouse_event(mut m, 35, 400, 300, true)
+        assert m.turn == 0.0
+        mouse_event(mut m, 35, 2, 300, true)
+        let edge = Cmd {}
+        mouse_cmd(mut m, mut edge)
+        assert edge.mouse_turn > 0.05
+        // and it stops when another window is in front
+        rest_mouse(mut m)
+        let away = Cmd {}
+        mouse_cmd(mut m, mut away)
+        assert away.mouse_turn == 0.0
+    }
+}
+
+test "the wheel goes through the weapons that can be fired" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let g = fresh_game(w)?
+        cycle_weapon(mut g, true)
+        assert g.player.next_weapon == WEAPON_FIST
+        cycle_weapon(mut g, false)
+        assert g.player.next_weapon == WEAPON_PISTOL
+        give_all_weapons(mut g)
+        let seen: u32 = 0
+        for _ in 0u64..9 { cycle_weapon(mut g, true); seen = seen | weapon_bit(g.player.next_weapon) }
+        assert seen == ALL_WEAPONS
+        assert g.player.next_weapon == WEAPON_PISTOL
+    }
+}
+
+test "an add-on WAD goes over the game" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let before = w.lumps.len()
+        let maps = map_lumps(w).len()
+        let plain = load_level(w, map_lumps(w)[0].0)
+        let second = load_level(w, map_lumps(w)[1].0)
+        assert add_wad(mut w, std.sys.Fs.read("assets/blood.wad")?)
+        // it has one map, a new sound, and sounds the game has already
+        assert map_lumps(w).len() == maps
+        assert w.lumps.len() == before + 1
+        let a = build_assets(w)
+        let l = bound_map(w, a, "MAP01")?
+        let .Some(old) = plain else { assert false; return }
+        assert l.lines.len() != old.lines.len()
+        // the map after it is as it was
+        let .Some(next) = second else { assert false; return }
+        assert bound_map(w, a, "MAP02")?.lines.len() == next.lines.len()
+        // and it can be finished
+        for ld in l.lines { if ld.special != 0 && ld.special != 48 { assert line_rule(ld.special).by != 0 } }
+        let g = start_level(move l, map_lumps(w)[0].0, new_player())
+        assert g.kills_total > 0
+        assert line_with(g, 11) != NO_ID || line_with(g, 52) != NO_ID
+        let _ = play_demo(mut g, 700)
+        // rubbish is turned away
+        assert !add_wad(mut w, Vec.filled<u8>(40, 7))
+    }
+}
+
+test "the dead on the floor are not standing up" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let a = build_assets(w)
+        // the corpses and gibs a map can be decorated with, and their frames
+        for (kind, frame) in [(10u16, 22u64), (12, 22), (15, 13), (18, 11), (19, 11), (20, 12), (21, 13), (22, 11)] {
+            let ac = make_monster(3004, 0.0, 0.0, 0.0)
+            ac.kind = kind
+            ac.frames = thing_info(kind).frames
+            ac.anim = 3.0
+            let (shown, _) = actor_frame(ac)
+            assert shown == frame
+            let .Some(set) = a.sprite_ids.lookup(thing_info(kind).sprite) else { assert false; return }
+            assert frame < a.sprites[set.to_u64()].frames.len()
+        }
+    }
+}
+
+/// Whether a noise was made this tic.
+fn heard(g: Game, name: str) -> bool {
+    for n in g.noises { if n.name == name { return true } }
+    false
+}
+
+test "the WAD has every sound the game asks for" {
+    provide { std.sys.Host } {
+        let bank = build_sounds(load_wad()?)
+        assert bank.samples.len() > 100
+        for s in bank.samples { assert s.data.len() > 0; assert s.rate >= 8000.0 }
+        for kind in [3004u16, 9, 65, 84, 3001, 3002, 58, 3005, 3003, 69, 16, 7, 3006, 66, 67, 64, 68, 71, 72, 88] {
+            let v = voice_of(kind)
+            assert v.death != ""
+            for name in [v.sight, v.pain, v.death, v.active] {
+                if name == "" { continue }
+                let first = if name.ends_with("#") { "${name[0..name.len() - 1]}1" } else { name.clone() }
+                assert bank.ids.lookup(first).is_some()
+            }
+        }
+        for kind in 1u8..10 { assert bank.ids.lookup(throw_noise(kind)).is_some() }
+        for name in ["PISTOL", "SHOTGN", "DSHTGN", "DBOPN", "DBLOAD", "DBCLS", "SAWUP", "SAWIDL", "SAWFUL", "SAWHIT", "PUNCH", "BFG", "BAREXP", "RXPLOD", "FIRXPL", "PLPAIN", "PLDETH", "PDIEHI", "OOF", "NOWAY", "ITEMUP", "WPNUP", "GETPOW", "DOROPN", "DORCLS", "BDOPN", "BDCLS", "PSTART", "PSTOP", "STNMOV", "SWTCHN", "SWTCHX", "TELEPT", "SLOP", "CLAW", "SKEPCH", "SKESWG", "SGTATK", "SKLATK", "MANATK", "VILATK", "HOOF", "METAL", "BSPWLK", "SGCOCK"] {
+            assert bank.ids.lookup(name).is_some()
+        }
+    }
+}
+
+test "a sound comes from where it is" {
+    provide { std.sys.Host } {
+        // facing east, north is on the left
+        let (l, r) = loudness(0.0, 400.0, 0.0, 0.0, 0.0)
+        assert l > r * 2.0
+        let (l2, r2) = loudness(0.0, -400.0, 0.0, 0.0, 0.0)
+        assert r2 > l2 * 2.0
+        // turned to face it, it is in the middle
+        let (l3, r3) = loudness(0.0, 400.0, 0.0, 0.0, 1.570796)
+        assert std.f64.abs(l3 - r3) < 0.01
+        // and it fades with distance
+        let (near, _) = loudness(100.0, 0.0, 0.0, 0.0, 0.0)
+        let (far, _) = loudness(1000.0, 0.0, 0.0, 0.0, 0.0)
+        let (gone, _) = loudness(1300.0, 0.0, 0.0, 0.0, 0.0)
+        assert near > far
+        assert far > 0.0
+        assert gone == 0.0
+    }
+}
+
+test "the mixer plays sounds and runs out of them" {
+    provide { std.sys.Host } {
+        let m = new_mixer(build_sounds(load_wad()?), 1.0)
+        let quiet = std.bytes.Bytes.new()
+        mix(mut m, 100, mut quiet)
+        assert quiet.len() == 400
+        for i in 0..quiet.len() { assert quiet.view_of()[i] == 0 }
+        play_sound(mut m, "PISTOL")
+        let out = std.bytes.Bytes.new()
+        mix(mut m, 4410, mut out)
+        assert out.len() == 17640
+        let loudest: i32 = 0
+        for i in 0..4410 {
+            let v = i16le(out.view_of(), i * 4).to_i32()
+            // in the middle, both sides are the same
+            assert v == i16le(out.view_of(), i * 4 + 2).to_i32()
+            loudest = std.num.max(loudest, std.num.max(v, -v))
+        }
+        assert loudest > 3000
+        assert m.playing.len() == 1
+        mix(mut m, SOUND_RATE * 3, mut out)
+        assert m.playing.len() == 0
+        // many at once do not wrap round, and are not all played
+        for _ in 0u64..40 { play_sound(mut m, "BAREXP") }
+        assert m.playing.len() == 16
+        mix(mut m, 100, mut out)
+        assert soften(1000.0) == 1000.0
+        assert soften(30000.0) > soften(25000.0)
+        assert soften(1000000.0) < 32767.0
+        assert soften(-1000000.0) > -32768.0
+        m.muted = true
+        out.clear()
+        mix(mut m, 100, mut out)
+        for i in 0..out.len() { assert out.view_of()[i] == 0 }
+    }
+}
+
+test "a new noise cuts off the old one from the same place" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let g = empty_game(w)?
+        let m = new_mixer(build_sounds(w), 1.0)
+        player_noise(mut g, "PISTOL")
+        hear(mut m, g)
+        hear(mut m, g)
+        assert m.playing.len() == 1
+        // what comes from nowhere in particular never is
+        g.noises.clear()
+        loud_noise(mut g, "ITEMUP")
+        hear(mut m, g)
+        hear(mut m, g)
+        assert m.playing.len() == 3
+    }
+}
+
+test "shooting, doors and lifts make their noises" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let a = build_assets(w)
+        let g = empty_game(w)?
+        g.player.lowered = 0.0
+        let shot = false
+        for _ in 0u64..10 { run_tic(mut g, Cmd { fire: true }); if heard(g, "PISTOL") { shot = true } }
+        assert shot
+        let d = game_with(w, a, 1)?
+        face_line(mut d, line_with(d, 1), 40.0)
+        run_tic(mut d, Cmd { act: true })
+        assert heard(d, "DOROPN")
+        let shut = false
+        for _ in 0u64..300 { run_tic(mut d, Cmd {}); if heard(d, "DORCLS") { shut = true } }
+        assert shut
+        let l = game_with(w, a, 62)?
+        assert run_line(mut l, line_with(l, 62), TARGET_PLAYER)
+        assert heard(l, "PSTART")
+        let (stops, starts): (u64, u64) = (0, 0)
+        for _ in 0u64..500 {
+            run_tic(mut l, Cmd {})
+            if heard(l, "PSTOP") { stops += 1 }
+            if heard(l, "PSTART") { starts += 1 }
+        }
+        assert stops == 2
+        assert starts == 1
+        // a monster cries out when it sees the player, and when it dies
+        let (mx, my) = clear_spot(g, 120.0)
+        g.noises.clear()
+        g.actors.push(make_monster(3002, mx, my, floor_at(g, mx, my)))
+        let index = g.actors.len() - 1
+        g.actors[index].angle = std.f64.atan2(g.player.y - my, g.player.x - mx)
+        update_actors(mut g, TIC)
+        assert heard(g, "SGTSIT")
+        damage_actor(mut g, index, 1000, TARGET_PLAYER)
+        assert heard(g, "SGTDTH")
+    }
+}
+
+test "an add-on WAD brings its own sounds" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let old = build_sounds(w)
+        assert add_wad(mut w, std.sys.Fs.read("assets/blood.wad")?)
+        let new = build_sounds(w)
+        assert new.samples.len() == old.samples.len()
+        let .Some(i) = old.ids.lookup("PLDETH") else { assert false; return }
+        let .Some(j) = new.ids.lookup("PLDETH") else { assert false; return }
+        assert old.samples[i].data.len() != new.samples[j].data.len()
+    }
+}
+
+/// Play one note on a chip and count how often it goes up through zero in a
+/// second.
+fn cycles(pitch: f64, t: Timbre) -> i64 {
+    let f = new_fm(1)
+    let p = t
+    p.attack = 15
+    p.holds = true
+    f.voices[0].second.t = p
+    tune(mut f.voices[0], pitch)
+    set_levels(mut f.voices[0], 63, 0)
+    key_on(mut f.voices[0])
+    let n: i64 = 0
+    let before: f64 = 0.0
+    for _ in 0u64..49716 {
+        let (s, _) = fm_sample(mut f)
+        if before < 0.0 && s >= 0.0 { n += 1 }
+        before = s
+    }
+    n
+}
+
+test "the chip plays the pitch it is given" {
+    provide { std.sys.Host } {
+        for pitch in [55i64, 110, 440, 880, 1760] {
+            let got = cycles(pitch.to_f64(), no_timbre())
+            assert got >= pitch - 1 - pitch / 200
+            assert got <= pitch + 1 + pitch / 200
+        }
+        // an operator can run at a multiple of its voice
+        let twice = no_timbre()
+        twice.multiple = 4
+        let got = cycles(440.0, twice)
+        assert got > 870
+        assert got < 890
+    }
+}
+
+test "the chip's waves are as loud and as shaped as they should be" {
+    provide { std.sys.Host } {
+        for wave in 0u8..4 {
+            let f = new_fm(1)
+            f.voices[0].second.t = Timbre { attack: 15, holds: true, wave: wave, ..no_timbre() }
+            tune(mut f.voices[0], 200.0)
+            set_levels(mut f.voices[0], 63, 0)
+            key_on(mut f.voices[0])
+            let (low, high): (f64, f64) = (0.0, 0.0)
+            let silent: u64 = 0
+            for _ in 0u64..49716 {
+                let (s, _) = fm_sample(mut f)
+                low = std.f64.min(low, s)
+                high = std.f64.max(high, s)
+                if s == 0.0 { silent += 1 }
+            }
+            // a voice reaches 4084 and no further
+            assert high > 4000.0
+            assert high <= 4096.0
+            if wave == 0 { assert low < -4000.0 } else { assert low == 0.0 }
+            // the second leaves out a half of the wave, and the last two quarters
+            if wave == 0 || wave == 2 { assert silent < 1000 }
+            if wave == 1 || wave == 3 { assert silent > 24000; assert silent < 26500 }
+        }
+        // 8 steps of level are 6 dB, which is half
+        let f = new_fm(1)
+        f.voices[0].second.t = Timbre { attack: 15, holds: true, ..no_timbre() }
+        tune(mut f.voices[0], 200.0)
+        set_levels(mut f.voices[0], 63, 8)
+        key_on(mut f.voices[0])
+        let high: f64 = 0.0
+        for _ in 0u64..5000 { let (s, _) = fm_sample(mut f); high = std.f64.max(high, s) }
+        assert high > 1990.0
+        assert high < 2100.0
+    }
+}
+
+test "the chip's envelopes take as long as the data sheet says" {
+    provide { std.sys.Host } {
+        // the time to fall 96 dB at each rate, in milliseconds: it halves with
+        // every step, from 39.28 seconds at rate 1
+        for (rate, ms) in [(6i32, 1227.5f64), (8, 306.9), (10, 76.7), (12, 19.2)] {
+            let f = new_fm(1)
+            f.voices[0].second.t = Timbre { attack: 15, release: rate, ..no_timbre() }
+            // low enough that the height of the note does not matter
+            tune(mut f.voices[0], 30.0)
+            set_levels(mut f.voices[0], 63, 0)
+            key_on(mut f.voices[0])
+            for _ in 0u64..50 { let _ = fm_sample(mut f) }
+            key_off(mut f.voices[0])
+            let n: u64 = 0
+            while !is_spent(f.voices[0]) && n < 200000 { let _ = fm_sample(mut f); n += 1 }
+            let took = n.to_f64() * 1000.0 / FM_RATE
+            assert took > ms * 0.9
+            assert took < ms * 1.1
+        }
+    }
+}
+
+test "every song plays to its end and round again" {
+    provide { std.sys.Host } {
+        let w = load_wad()?
+        let b = build_songs(w)
+        assert b.songs.len() == 35
+        assert b.instruments.len() == 175
+        for n in 1u64..33 { assert b.ids.lookup(map_song("MAP${n / 10}${n % 10}")).is_some() }
+        let m = new_music(move b, 1.0)
+        for name in ["RUNNIN", "ROMERO", "DM2TTL", "DM2INT", "EVIL", "DDTBLU", "SHAWN", "MESSAG"] {
+            play_song(mut m, name)
+            assert m.playing
+            // only the events, without making the sound
+            let samples: f64 = 0.0
+            for _ in 0u64..100000 {
+                m.wait = 0.0
+                next_events(mut m)
+                if m.loops > 0 { break }
+                samples += m.wait
+            }
+            assert m.loops == 1
+            assert m.playing
+            let secs = samples / FM_RATE
+            assert secs > 10.0
+            assert secs < 500.0
+        }
+    }
+}
+
+test "the music is heard, and stops when it is told to" {
+    provide { std.sys.Host } {
+        let m = new_mixer(build_sounds(load_wad()?), 1.0)
+        m.music = new_music(build_songs(load_wad()?), 1.0)
+        for name in ["RUNNIN", "STALKS", "DM2TTL", "DEAD", "ROMERO"] {
+            play_song(mut m.music, name)
+            let out = std.bytes.Bytes.new()
+            mix(mut m, SOUND_RATE * 8, mut out)
+            let power: f64 = 0.0
+            let peak: i32 = 0
+            for i in 0..out.len() / 2 {
+                let v = i16le(out.view_of(), i * 2).to_i32()
+                power += (v * v).to_f64()
+                peak = std.num.max(peak, std.num.max(v, -v))
+            }
+            assert std.f64.sqrt(power / (out.len() / 2).to_f64()) > 300.0
+            assert peak > 2000
+        }
+        // the same song again carries on, and holding it is silence
+        let at = m.music.at
+        play_song(mut m.music, "ROMERO")
+        assert m.music.at == at
+        m.music.held = true
+        let out = std.bytes.Bytes.new()
+        mix(mut m, 1000, mut out)
+        for i in 0..out.len() { assert out.view_of()[i] == 0 }
+        assert m.music.at == at
+    }
+}

@@ -1,0 +1,149 @@
+namespace blood_doom
+
+/// How high a step a thing can walk up, or a monster down.
+pub const STEP_HEIGHT: f64 = 24.0
+
+/// What the level is like around a thing standing at a place.
+@derive(Copy)
+pub struct Spot {
+    pub floor: f64
+    pub ceil: f64
+    /// The lowest floor the thing hangs over.
+    pub low: f64
+    /// A line it cannot cross at all, or NO_ID.
+    pub wall: u32
+    /// The line that set the floor or the ceiling, or NO_ID.
+    pub step: u32
+}
+
+/// Whether a square box around a point straddles a line.
+fn box_on_line(l: Level, ld: Linedef, x: f64, y: f64, r: f64) -> bool {
+    if x + r <= ld.min_x || x - r >= ld.max_x || y + r <= ld.min_y || y - r >= ld.max_y { return false }
+    let a = l.vertices[ld.v1.to_u64()]
+    let b = l.vertices[ld.v2.to_u64()]
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    // the corners furthest to either side of the line
+    let middle = dx * (y - a.y) - dy * (x - a.x)
+    let reach = r * (std.f64.abs(dx) + std.f64.abs(dy))
+    std.f64.abs(middle) < reach
+}
+
+/// Feel out the place a thing would stand.
+pub fn feel(l: Level, x: f64, y: f64, r: f64, monster: bool) -> Spot {
+    let s = l.sectors[sector_under(l, x, y).to_u64()]
+    let spot = Spot { floor: s.floor_h, ceil: s.ceil_h, low: s.floor_h, wall: NO_ID, step: NO_ID }
+    for i in 0..l.lines.len() {
+        let ld = l.lines[i]
+        if !box_on_line(l, ld, x, y, r) { continue }
+        if ld.back_sector < 0 || ld.flags & LINE_BLOCKS != 0 || (monster && ld.flags & LINE_BLOCKS_MONSTERS != 0) {
+            spot.wall = i.to_u32()
+            continue
+        }
+        let f = l.sectors[ld.front_sector.to_u64()]
+        let b = l.sectors[ld.back_sector.to_u64()]
+        let top = std.f64.min(f.ceil_h, b.ceil_h)
+        let bottom = std.f64.max(f.floor_h, b.floor_h)
+        let low = std.f64.min(f.floor_h, b.floor_h)
+        if top < spot.ceil { spot.ceil = top; spot.step = i.to_u32() }
+        if bottom > spot.floor { spot.floor = bottom; spot.step = i.to_u32() }
+        if low < spot.low { spot.low = low }
+    }
+    spot
+}
+
+/// Whether a thing `height` high, with its feet at `z`, can step to a spot.
+pub fn can_step(s: Spot, z: f64, height: f64, walks: bool, monster: bool) -> bool {
+    if s.wall != NO_ID { return false }
+    if s.ceil - s.floor < height { return false }
+    if s.ceil - z < height { return false }
+    if walks && s.floor - z > STEP_HEIGHT { return false }
+    if !walks && s.floor > z + STEP_HEIGHT { return false }
+    if monster && walks && s.floor - s.low > STEP_HEIGHT { return false }
+    true
+}
+
+/// Where a ray crosses a line, as a distance along the ray, or -1.
+@inline
+fn cross_at(l: Level, ld: Linedef, x: f64, y: f64, dx: f64, dy: f64) -> f64 {
+    let a = l.vertices[ld.v1.to_u64()]
+    let b = l.vertices[ld.v2.to_u64()]
+    let ex = b.x - a.x
+    let ey = b.y - a.y
+    let den = dx * ey - dy * ex
+    if std.f64.abs(den) < 0.000001 { return -1.0 }
+    let u = ((a.x - x) * dy - (a.y - y) * dx) / den
+    if u < 0.0 || u > 1.0 { return -1.0 }
+    ((a.x - x) * ey - (a.y - y) * ex) / den
+}
+
+/// The distance to the first wall or high step along a ray, and its line.
+pub fn cast_ray(l: Level, x: f64, y: f64, dx: f64, dy: f64, max_dist: f64) -> (f64, u32) {
+    let best = max_dist
+    let best_line = NO_ID
+    for i in 0..l.lines.len() {
+        let ld = l.lines[i]
+        let t = cross_at(l, ld, x, y, dx, dy)
+        if t <= 0.05 || t >= best { continue }
+        if ld.back_sector >= 0 {
+            let f = l.sectors[ld.front_sector.to_u64()]
+            let b = l.sectors[ld.back_sector.to_u64()]
+            if std.f64.abs(f.floor_h - b.floor_h) <= STEP_HEIGHT && std.f64.abs(f.ceil_h - b.ceil_h) <= STEP_HEIGHT { continue }
+        }
+        best = t
+        best_line = i.to_u32()
+    }
+    (best, best_line)
+}
+
+/// The first line a shot runs into, flying at a slope from a height.
+pub fn trace_shot(l: Level, x: f64, y: f64, z: f64, dx: f64, dy: f64, slope: f64, range: f64) -> (f64, u32) {
+    let best = range
+    let best_line = NO_ID
+    for i in 0..l.lines.len() {
+        let ld = l.lines[i]
+        let t = cross_at(l, ld, x, y, dx, dy)
+        if t <= 0.0 || t >= best { continue }
+        if ld.back_sector >= 0 {
+            let f = l.sectors[ld.front_sector.to_u64()]
+            let b = l.sectors[ld.back_sector.to_u64()]
+            let at = z + slope * t
+            if at > std.f64.max(f.floor_h, b.floor_h) && at < std.f64.min(f.ceil_h, b.ceil_h) { continue }
+        }
+        best = t
+        best_line = i.to_u32()
+    }
+    (best, best_line)
+}
+
+/// The slopes an eye can see a standing thing between, or none if it is
+/// hidden. This is Doom's sight check: every gap on the way narrows the view.
+pub fn sight(l: Level, x: f64, y: f64, z: f64, tx: f64, ty: f64, low: f64, high: f64) -> Option<(f64, f64)> {
+    let dx = tx - x
+    let dy = ty - y
+    let dist = std.f64.max(std.f64.hypot(dx, dy), 1.0)
+    let ux = dx / dist
+    let uy = dy / dist
+    let bottom = (low - z) / dist
+    let top = (high - z) / dist
+    let min_x = std.f64.min(x, tx)
+    let max_x = std.f64.max(x, tx)
+    let min_y = std.f64.min(y, ty)
+    let max_y = std.f64.max(y, ty)
+    for i in 0..l.lines.len() {
+        let ld = l.lines[i]
+        if ld.max_x < min_x || ld.min_x > max_x || ld.max_y < min_y || ld.min_y > max_y { continue }
+        let t = cross_at(l, ld, x, y, ux, uy)
+        if t <= 0.0 || t >= dist { continue }
+        if ld.back_sector < 0 { return .None }
+        let f = l.sectors[ld.front_sector.to_u64()]
+        let b = l.sectors[ld.back_sector.to_u64()]
+        let open_top = std.f64.min(f.ceil_h, b.ceil_h)
+        let open_bottom = std.f64.max(f.floor_h, b.floor_h)
+        if open_bottom >= open_top { return .None }
+        if f.floor_h != b.floor_h { bottom = std.f64.max(bottom, (open_bottom - z) / t) }
+        if f.ceil_h != b.ceil_h { top = std.f64.min(top, (open_top - z) / t) }
+        if top <= bottom { return .None }
+    }
+    .Some((bottom, top))
+}

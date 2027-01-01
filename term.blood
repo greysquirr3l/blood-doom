@@ -1,0 +1,550 @@
+namespace blood_doom
+
+// The terminal: what it can do, the keys it sends and the pictures it shows.
+//
+// A terminal that speaks the kitty graphics protocol gets every pixel of the
+// frame, and one that speaks the kitty keyboard protocol says when a key is
+// let go. Any other terminal gets half blocks, and a guess at the keys.
+
+/// The things a key can ask for while it is held down.
+pub const HOLD_FORWARD: u64 = 0
+pub const HOLD_BACK: u64 = 1
+pub const HOLD_STEP_LEFT: u64 = 2
+pub const HOLD_STEP_RIGHT: u64 = 3
+pub const HOLD_LEFT: u64 = 4
+pub const HOLD_RIGHT: u64 = 5
+pub const HOLD_UP: u64 = 6
+pub const HOLD_DOWN: u64 = 7
+pub const HOLD_FIRE: u64 = 8
+pub const HOLD_RUN: u64 = 9
+pub const HOLDS: u64 = 10
+
+/// Key codes above the letters, for the keys that are not letters.
+pub const KEY_UP: u32 = 0x10001
+pub const KEY_DOWN: u32 = 0x10002
+pub const KEY_LEFT: u32 = 0x10003
+pub const KEY_RIGHT: u32 = 0x10004
+pub const KEY_SHIFT: u32 = 0x10005
+pub const KEY_CTRL: u32 = 0x10006
+pub const KEY_OTHER: u32 = 0x10007
+
+/// Something the terminal said.
+@derive(Copy, Eq)
+pub enum Event {
+    Nothing
+    /// A key went down: its code, in lower case, and whether it is a repeat.
+    Down { code: u32, again: bool, shift: bool, ctrl: bool }
+    Up { code: u32 }
+    /// An answer to a question: the kind of answer, by its last letter.
+    Graphics { ok: bool }
+    Keyboard
+    Attributes
+    /// Whether the terminal knows a mode it was asked about.
+    Mode { code: u32, known: bool }
+    /// The mouse moved, or a button or the wheel did something. `code` is the
+    /// button as the terminal numbers it, and the place is counted from 1.
+    Mouse { code: u32, x: u32, y: u32, down: bool }
+    /// The terminal's window came to the front, or went away from it.
+    Focus { here: bool }
+}
+
+/// Bytes read from the terminal but not yet understood.
+pub struct Input {
+    pub buf: Vec<u8>
+    pub pos: u64
+    /// Whether the input ended in an escape that may be the start of more.
+    pub waited: bool
+}
+
+/// An empty keyboard.
+pub fn new_input() -> Input { Input { buf: Vec.new(), pos: 0, waited: false } }
+
+/// How the terminal shows a picture.
+@derive(Copy, Eq)
+pub enum Screen {
+    /// Pixels, handed over in shared memory.
+    Shared
+    /// Pixels, sent down the line.
+    Direct
+    Truecolor
+    Ansi256
+}
+
+/// What the terminal can do.
+@derive(Copy)
+pub struct Talents {
+    pub screen: Screen
+    /// Whether it says when a key is let go.
+    pub releases: bool
+    /// Whether it says where the mouse is to the pixel, not to the letter.
+    pub pixels: bool
+}
+
+/// The size of the terminal: columns, rows, and pixels if it knows them.
+pub fn terminal_size() -> (u64, u64, u64, u64) needs { std.os.Libc } {
+    let ws = try { std.os.term_winsize(1)? } catch { std.os.Errno { .. } => return (80, 24, 0, 0) }
+    (std.num.max(ws.cols.to_u64(), 20), std.num.max(ws.rows.to_u64(), 8), ws.x_pixels.to_u64(), ws.y_pixels.to_u64())
+}
+
+/// Put the terminal into raw mode, so keys arrive one at a time.
+pub fn enter_raw() -> Option<std.sys.TtyMode> needs { std.sys.Tty } {
+    let fd = std.os.from_raw(0)
+    let res: Option<std.sys.TtyMode> = try { .Some(std.sys.Tty.raw_mode(fd)?) } catch { std.sys.IoError { .. } => .None }
+    let _ = std.os.into_raw(fd)
+    res
+}
+
+/// Put the terminal back the way it was.
+pub fn leave_raw(mode: std.sys.TtyMode) needs { std.sys.Tty } {
+    let fd = std.os.from_raw(0)
+    let _ = try { std.sys.Tty.restore(fd, mode)? } catch { std.sys.IoError { .. } => () }
+    let _ = std.os.into_raw(fd)
+}
+
+/// Read whatever has arrived, waiting at most `wait_ms` for the first byte.
+pub fn fill_input(mut input: Input, wait_ms: i32) needs { std.os.Libc } {
+    if input.pos > 0 {
+        input.buf = input.buf[input.pos..input.buf.len()].to_vec()
+        input.pos = 0
+    }
+    let wait = wait_ms
+    let tmp: [u8; 256] = [0; 256]
+    while std.os.term_poll(0, std.os.POLLIN, wait) > 0 {
+        let n = try { std.os.Libc.read(0, mut tmp)? } catch { std.os.Errno { .. } => break }
+        if n <= 0 { break }
+        for i in 0..n.to_u64() { input.buf.push(tmp[i]) }
+        wait = 0
+        if input.buf.len() > 8192 { break }
+    }
+}
+
+/// A key that has just gone down, with nothing held beside it.
+fn tapped(code: u32) -> Event { .Down { code: code, again: false, shift: false, ctrl: false } }
+
+/// Leave a half of something in the input, until the rest of it arrives.
+fn half(mut input: Input) -> Event {
+    // nothing the terminal says is this long, so it is not going to end
+    if input.buf.len() - input.pos > 256 { input.pos = input.buf.len() }
+    .Nothing
+}
+
+/// Understand the next thing in the input. Call `fill_input` first.
+pub fn next_event(mut input: Input) -> Event {
+    let left = input.buf.len() - input.pos
+    if left == 0 { return .Nothing }
+    let b = input.buf[input.pos]
+    if b != 27 {
+        input.pos += 1
+        if b == 3 { return .Down { code: 99, again: false, shift: false, ctrl: true } }
+        if b == 10 || b == 13 { return tapped(13) }
+        if b == 8 { return tapped(127) }
+        if b >= 65 && b <= 90 { return .Down { code: (b + 32).to_u32(), again: false, shift: true, ctrl: false } }
+        return tapped(b.to_u32())
+    }
+    if left == 1 {
+        // the escape key, unless more comes with the next read
+        if !input.waited { input.waited = true; return .Nothing }
+        input.waited = false
+        input.pos += 1
+        return tapped(27)
+    }
+    input.waited = false
+    let kind = input.buf[input.pos + 1]
+    if kind == 95 {
+        // a graphics answer runs up to ESC \
+        let i = input.pos + 2
+        while i + 1 < input.buf.len() && !(input.buf[i] == 27 && input.buf[i + 1] == 92) { i += 1 }
+        if i + 1 >= input.buf.len() { return half(mut input) }
+        let ok = i >= input.pos + 4 && input.buf[i - 2] == 79 && input.buf[i - 1] == 75
+        input.pos = std.num.min(i + 2, input.buf.len())
+        return .Graphics { ok: ok }
+    }
+    if kind == 79 && left < 3 { return half(mut input) }
+    if kind == 79 {
+        let c = input.buf[input.pos + 2]
+        input.pos += 3
+        return tapped(arrow_code(c))
+    }
+    if kind != 91 { input.pos += 1; return tapped(27) }
+    // ESC [ numbers letter, where the numbers are split by ; and :
+    let i = input.pos + 2
+    let asks = i < input.buf.len() && input.buf[i] == 63
+    let mouse = i < input.buf.len() && input.buf[i] == 60
+    if asks || mouse { i += 1 }
+    // a place left of the window or above it counts as its edge
+    let minus = false
+    let nums: [u32; 3] = [0; 3]
+    let event: u32 = 1
+    let field: u64 = 0
+    let part: u64 = 0
+    while i < input.buf.len() && (input.buf[i] < 64 || input.buf[i] > 126) {
+        let c = input.buf[i]
+        if c == 59 { field += 1; part = 0; minus = false }
+        else if c == 58 { part += 1; if field == 1 && part == 1 { event = 0 } }
+        else if c == 45 { minus = true }
+        else if c >= 48 && c <= 57 && !minus {
+            let d = (c - 48).to_u32()
+            if field < 3 && part == 0 && nums[field] < 1000000 { nums[field] = nums[field] * 10 + d }
+            if field == 1 && part == 1 && event < 1000 { event = event * 10 + d }
+        }
+        i += 1
+    }
+    if i >= input.buf.len() { return half(mut input) }
+    let last = input.buf[i]
+    input.pos = i + 1
+    if mouse { return .Mouse { code: nums[0], x: nums[1], y: nums[2], down: last == 77 } }
+    if asks {
+        if last == 121 { return .Mode { code: nums[0], known: nums[1] != 0 } }
+        return if last == 117 { .Keyboard } else { .Attributes }
+    }
+    if last == 73 || last == 79 { return .Focus { here: last == 73 } }
+    let code = if last == 117 { plain_code(nums[0]) } else { arrow_code(last) }
+    let mods = if nums[1] > 0 { nums[1] - 1 } else { 0 }
+    if event == 3 { return .Up { code: code } }
+    .Down { code: code, again: event == 2, shift: mods & 1 != 0, ctrl: mods & 4 != 0 }
+}
+
+fn arrow_code(c: u8) -> u32 {
+    match c {
+        65 => KEY_UP
+        66 => KEY_DOWN
+        67 => KEY_RIGHT
+        68 => KEY_LEFT
+        _ => KEY_OTHER
+    }
+}
+
+fn plain_code(c: u32) -> u32 {
+    match c {
+        57441 | 57447 => KEY_SHIFT
+        57442 | 57448 => KEY_CTRL
+        57414 => 13
+        57399 | 57400 | 57401 | 57402 | 57403 | 57404 | 57405 | 57406 | 57407 | 57408 => c - 57399 + 48
+        _ => if c >= 65 && c <= 90 { c + 32 } else if c > 255 { KEY_OTHER } else { c }
+    }
+}
+
+/// What holding a key down does, if anything.
+pub fn hold_of(code: u32) -> Option<u64> {
+    match code {
+        119 => .Some(HOLD_FORWARD)
+        115 => .Some(HOLD_BACK)
+        97 => .Some(HOLD_STEP_LEFT)
+        100 => .Some(HOLD_STEP_RIGHT)
+        KEY_LEFT => .Some(HOLD_LEFT)
+        KEY_RIGHT => .Some(HOLD_RIGHT)
+        KEY_UP => .Some(HOLD_UP)
+        KEY_DOWN => .Some(HOLD_DOWN)
+        32 | KEY_CTRL => .Some(HOLD_FIRE)
+        KEY_SHIFT => .Some(HOLD_RUN)
+        _ => .None
+    }
+}
+
+/// The keys that are down.
+pub struct Keyboard {
+    /// When each one will be taken as let go, in seconds.
+    pub until: [f64; 10]
+    pub since: [f64; 10]
+    pub releases: bool
+}
+
+/// A keyboard with nothing pressed.
+pub fn new_keyboard(releases: bool) -> Keyboard {
+    Keyboard { until: [0.0; 10], since: [0.0; 10], releases: releases }
+}
+
+/// Press a key. Without releases, a key stays down a moment after each time
+/// the terminal repeats it, and a little longer the first time, because the
+/// repeats take a while to start.
+pub fn press(mut k: Keyboard, hold: u64, now: f64, shift: bool) {
+    if k.releases { k.until[hold] = now + 1000000.0; return }
+    let held = now < k.until[hold] + 0.3
+    k.until[hold] = now + (if held { 0.12 } else { 0.2 })
+    if shift && hold < HOLD_FIRE { k.until[HOLD_RUN] = k.until[hold] }
+}
+
+/// Let a key go.
+pub fn release(mut k: Keyboard, hold: u64) { k.until[hold] = 0.0 }
+
+/// 1 while a key is down, and 0 when it is not.
+fn is_down(k: Keyboard, hold: u64, now: f64) -> f64 { if now < k.until[hold] { 1.0 } else { 0.0 } }
+
+/// Turn the keys that are down into what the player asks for.
+pub fn held_cmd(k: Keyboard, now: f64) -> Cmd {
+    Cmd {
+        forward: is_down(k, HOLD_FORWARD, now) - is_down(k, HOLD_BACK, now)
+        strafe: is_down(k, HOLD_STEP_LEFT, now) - is_down(k, HOLD_STEP_RIGHT, now)
+        turn: is_down(k, HOLD_LEFT, now) - is_down(k, HOLD_RIGHT, now)
+        look: is_down(k, HOLD_UP, now) - is_down(k, HOLD_DOWN, now)
+        run: is_down(k, HOLD_RUN, now) > 0.0
+        fire: is_down(k, HOLD_FIRE, now) > 0.0
+        act: false
+    }
+}
+
+/// Let every key go.
+pub fn release_all(mut k: Keyboard) { k.until = [0.0; 10] }
+
+/// Write bytes to the terminal.
+pub fn write_bytes(bytes: std.bytes.Bytes) -> bool needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(bytes.view_of())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Write text, where `~` stands for the escape character.
+pub fn write_codes(text: str) needs { std.sys.Stdio } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_codes(mut out, text)
+    let _ = write_bytes(out)
+}
+
+/// Add text to a buffer, where `~` stands for the escape character.
+fn push_codes(mut out: std.bytes.Bytes, text: str) {
+    for i in 0..text.len() { out.push_byte(if text.byte(i) == 126 { 27 } else { text.byte(i) }) }
+}
+
+/// The shared memory a frame travels in. The terminal removes it once read.
+fn shared_path(n: u64) -> str { "/dev/shm/blood-doom-${n}" }
+
+/// Ask the terminal what it can do.
+///
+/// Every terminal answers the last question, so once that answer is in there
+/// are no more to wait for.
+pub fn ask_talents(mut input: Input, pid: u64) -> Talents needs { std.os.Libc, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let t = Talents { screen: if truecolor() { .Truecolor } else { .Ansi256 }, releases: false, pixels: false }
+    let wanted = std.sys.Env.var("DOOM_SCREEN") ?? ""
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let path = shared_path(pid)
+    let shared = try { std.sys.Fs.write(path, Vec.filled<u8>(3, 0))?; true } catch { std.sys.IoError { .. } => false }
+    push_codes(mut out, "~[?u~_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA~\\")
+    if shared { push_codes(mut out, "~_Gi=32,s=1,v=1,a=q,t=s,f=24;${std.enc.base64_str(std.bytes.of_str(path[8..path.len()]), .Standard)}~\\") }
+    push_codes(mut out, "~[?1016$$p~[c")
+    let _ = write_bytes(out)
+    let answers: u64 = 0
+    let start = now_seconds()
+    let asked = true
+    while asked && now_seconds() - start < 1.0 {
+        fill_input(mut input, 50)
+        loop {
+            match next_event(mut input) {
+                .Nothing => break
+                .Graphics { ok } => {
+                    answers += 1
+                    if ok { t.screen = if answers == 1 { .Direct } else { .Shared } }
+                }
+                .Keyboard => t.releases = true
+                .Mode { code, known } => { if code == 1016 { t.pixels = known } }
+                .Attributes => { asked = false; break }
+                _ => {}
+            }
+        }
+    }
+    if shared { let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false } }
+    if wanted == "blocks" { t.screen = if truecolor() { .Truecolor } else { .Ansi256 } }
+    if wanted == "direct" { t.screen = .Direct }
+    t
+}
+
+/// Whether the terminal says it has all the colours.
+fn truecolor() -> bool needs { std.sys.Env } {
+    let v = std.sys.Env.var("COLORTERM") ?? ""
+    v.contains("truecolor") || v.contains("24bit")
+}
+
+/// The time on the clock, in seconds.
+pub fn now_seconds() -> f64 needs { std.sys.Clock } { std.sys.Clock.now().to_f64() / 1000000000.0 }
+
+/// A way of making a picture brighter: what each of 256 levels becomes.
+pub fn gamma_table(level: u64) -> Vec<u32> {
+    let power = 1.0 / (1.0 + level.to_f64() * 0.25)
+    let out: Vec<u32> = Vec.with_capacity<u32>(256)
+    for i in 0u64..256 { out.push((std.f64.pow(i.to_f64() / 255.0, power) * 255.0 + 0.5).to_u32()) }
+    out
+}
+
+/// The colours a frame is shown with, after its tint and the brightness.
+pub fn shown_palette(a: Assets, tint: u64, gamma: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(256)
+    for i in 0u64..256 {
+        let c = a.palettes[tint * 256 + i]
+        out.push((gamma[(c >> 16).to_u64()] << 16) | (gamma[((c >> 8) & 255).to_u64()] << 8) | gamma[(c & 255).to_u64()])
+    }
+    out
+}
+
+/// The frame as red, green and blue bytes.
+pub fn frame_rgb(fb: Frame, palette: Vec<u32>) -> Vec<u8> {
+    let n = fb.w * fb.h
+    let out: Vec<u8> = Vec.filled<u8>(n * 3, 0)
+    for i in 0..n {
+        let c = palette[fb.pixels[i].to_u64()]
+        out[i * 3] = ((c >> 16) & 255).to_u8()
+        out[i * 3 + 1] = ((c >> 8) & 255).to_u8()
+        out[i * 3 + 2] = (c & 255).to_u8()
+    }
+    out
+}
+
+/// The frame as a picture file.
+pub fn frame_ppm(fb: Frame, palette: Vec<u32>) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(fb.w * fb.h * 3 + 64)
+    out.push_str("P6\n${fb.w} ${fb.h}\n255\n")
+    out.push_bytes(frame_rgb(fb, palette))
+    out
+}
+
+/// Where a frame goes on the terminal: its top left cell and its size.
+@derive(Copy)
+pub struct Place {
+    pub col: u64
+    pub row: u64
+    pub cols: u64
+    pub rows: u64
+}
+
+/// How wide a cell is for its height, for a terminal that will not say.
+fn cell_shape(size: (u64, u64, u64, u64)) -> f64 {
+    if size.2 == 0 || size.3 == 0 { return 0.5 }
+    (size.2.to_f64() / size.0.to_f64()) / (size.3.to_f64() / size.1.to_f64())
+}
+
+/// The widest frame a terminal has room for, from 4:3 up to a cinema's shape,
+/// in columns of a 200 row page.
+pub fn page_width(size: (u64, u64, u64, u64)) -> u64 {
+    let shape = size.0.to_f64() * cell_shape(size) / size.1.to_f64()
+    let w = (200.0 * 1.2 * std.f64.clamp(shape, 4.0 / 3.0, 2.2)).to_u64()
+    std.num.max(w / 2 * 2, 320)
+}
+
+/// Fit a frame into the terminal, in the middle and in its proper shape.
+pub fn place_frame(size: (u64, u64, u64, u64), page: u64) -> Place {
+    let shape = page.to_f64() / 240.0 / cell_shape(size)
+    let rows = size.1
+    let cols = std.num.min((rows.to_f64() * shape + 0.5).to_u64(), size.0)
+    if cols == size.0 { rows = std.num.clamp((cols.to_f64() / shape + 0.5).to_u64(), 1, size.1) }
+    Place { col: (size.0 - cols) / 2, row: (size.1 - rows) / 2, cols: cols, rows: rows }
+}
+
+/// The codes that show a frame as real pixels.
+///
+/// Two pictures take turns, so that the new one is up before the old one
+/// goes and nothing flickers.
+pub fn image_codes(fb: Frame, palette: Vec<u32>, at: Place, screen: Screen, pid: u64, count: u64) -> (std.bytes.Bytes, Vec<u8>, str) {
+    let rgb = frame_rgb(fb, palette)
+    let id = 40 + count % 2
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(if screen == .Shared { 512 } else { rgb.len() * 3 / 2 })
+    push_codes(mut out, "~[?2026h~[${at.row + 1};${at.col + 1}H")
+    let head = "a=T,i=${id},p=1,f=24,s=${fb.w},v=${fb.h},c=${at.cols},r=${at.rows},C=1,z=${count % 1000}"
+    let path = ""
+    if screen == .Shared {
+        path = shared_path(pid * 10 + count % 8)
+        push_codes(mut out, "~_G${head},t=s;${std.enc.base64_str(std.bytes.of_str(path[8..path.len()]), .Standard)}~\\")
+    } else {
+        // in pieces of 4096 letters, as the protocol asks
+        let from: u64 = 0
+        while from < rgb.len() {
+            let to = std.num.min(from + 3072, rgb.len())
+            let more = if to < rgb.len() { 1u64 } else { 0u64 }
+            if from == 0 { push_codes(mut out, "~_G${head},t=d,m=${more};") } else { push_codes(mut out, "~_Gm=${more};") }
+            out.push_str(std.enc.base64_str(rgb[from..to], .Standard))
+            push_codes(mut out, "~\\")
+            from = to
+        }
+    }
+    push_codes(mut out, "~_Ga=d,d=I,i=${41 - count % 2},q=2;~\\~[?2026l")
+    (out, rgb, path)
+}
+
+/// The nearest of the 256 terminal colours.
+fn rgb256(rgb: u32) -> u64 {
+    let r = ((rgb >> 16) & 255).to_u64()
+    let g = ((rgb >> 8) & 255).to_u64()
+    let b = (rgb & 255).to_u64()
+    let most = std.num.max(r, std.num.max(g, b))
+    let least = std.num.min(r, std.num.min(g, b))
+    if most - least < 10 { return 232 + std.num.min(most * 24 / 256, 23) }
+    16 + 36 * ((r * 5 + 127) / 255) + 6 * ((g * 5 + 127) / 255) + (b * 5 + 127) / 255
+}
+
+/// Shrink a frame to a number of columns and rows, mixing the pixels that
+/// fall together so that thin things do not flicker.
+pub fn shrink(fb: Frame, palette: Vec<u32>, cols: u64, rows: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(cols * rows)
+    for y in 0..rows {
+        let y0 = y * fb.h / rows
+        let y1 = std.num.max((y + 1) * fb.h / rows, y0 + 1)
+        for x in 0..cols {
+            let x0 = x * fb.w / cols
+            let x1 = std.num.max((x + 1) * fb.w / cols, x0 + 1)
+            let (r, g, b): (u32, u32, u32) = (0, 0, 0)
+            for py in y0..y1 {
+                for px in x0..x1 {
+                    let c = palette[fb.pixels[py * fb.w + px].to_u64()]
+                    r += (c >> 16) & 255
+                    g += (c >> 8) & 255
+                    b += c & 255
+                }
+            }
+            let n = ((y1 - y0) * (x1 - x0)).to_u32()
+            out.push(((r / n) << 16) | ((g / n) << 8) | (b / n))
+        }
+    }
+    out
+}
+
+/// Set the colour of the upper or the lower half of a cell.
+fn push_colour(mut out: std.bytes.Bytes, rgb: u32, lower: bool, full: bool) {
+    push_codes(mut out, if lower { "~[48;" } else { "~[38;" })
+    if full {
+        out.push_str("2;")
+        out.push_u64(((rgb >> 16) & 255).to_u64())
+        out.push_byte(59)
+        out.push_u64(((rgb >> 8) & 255).to_u64())
+        out.push_byte(59)
+        out.push_u64((rgb & 255).to_u64())
+    } else {
+        out.push_str("5;")
+        out.push_u64(rgb256(rgb))
+    }
+    out.push_byte(109)
+}
+
+/// The codes that show a shrunken frame as half blocks, leaving out the cells
+/// that have not changed since `old`.
+pub fn block_codes(now: Vec<u32>, old: Vec<u32>, at: Place, full: bool) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536)
+    push_codes(mut out, "~[?2026h")
+    let fresh = old.len() != now.len()
+    let last_top: u32 = NO_ID
+    let last_bottom: u32 = NO_ID
+    for row in 0..at.rows {
+        let here = false
+        for x in 0..at.cols {
+            let top = now[row * 2 * at.cols + x]
+            let bottom = now[(row * 2 + 1) * at.cols + x]
+            if !fresh && old[row * 2 * at.cols + x] == top && old[(row * 2 + 1) * at.cols + x] == bottom { here = false; continue }
+            if !here {
+                push_codes(mut out, "~[${at.row + row + 1};${at.col + x + 1}H")
+                here = true
+            }
+            if top != last_top { push_colour(mut out, top, false, full); last_top = top }
+            if bottom != last_bottom { push_colour(mut out, bottom, true, full); last_bottom = bottom }
+            out.push_str("▀")
+        }
+    }
+    push_codes(mut out, "~[0m~[?2026l")
+    out
+}
+
+/// A shrunken frame as plain text, one row to a line.
+pub fn frame_text(now: Vec<u32>, cols: u64) -> std.bytes.Bytes {
+    let ramp = " .:-=+*#%@"
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(now.len() * 2)
+    for i in 0..now.len() {
+        let c = now[i]
+        let light = (((c >> 16) & 255) * 77 + ((c >> 8) & 255) * 151 + (c & 255) * 28) / 256
+        out.push_byte(ramp.byte(std.num.min((light * 10 / 160).to_u64(), 9)))
+        if (i + 1) % cols == 0 { out.push_byte(10) }
+    }
+    out
+}

@@ -1,0 +1,907 @@
+namespace blood_doom
+
+/// The weapons, in the order the player picks them.
+pub const WEAPON_FIST: u8 = 1
+pub const WEAPON_PISTOL: u8 = 2
+pub const WEAPON_SHOTGUN: u8 = 3
+pub const WEAPON_CHAINGUN: u8 = 4
+pub const WEAPON_ROCKET: u8 = 5
+pub const WEAPON_PLASMA: u8 = 6
+pub const WEAPON_CHAINSAW: u8 = 7
+pub const WEAPON_BFG: u8 = 8
+pub const WEAPON_SUPER: u8 = 9
+
+/// Every weapon, as bits.
+pub const ALL_WEAPONS: u32 = 511
+
+/// The states a thing in the level can be in.
+pub const ACTOR_ALIVE: u8 = 0
+pub const ACTOR_AWAKE: u8 = 1
+pub const ACTOR_DEAD: u8 = 2
+
+/// What a monster is doing.
+pub const AI_IDLE: u8 = 0
+pub const AI_CHASE: u8 = 1
+pub const AI_PAIN: u8 = 2
+pub const AI_DEAD: u8 = 3
+pub const AI_ATTACK: u8 = 4
+
+/// What a monster is fighting: nothing, the player, or another monster.
+pub const TARGET_NONE: i64 = -1
+pub const TARGET_PLAYER: i64 = -2
+
+/// How close a monster has to be to claw the player, in map units.
+pub const MELEE_RANGE: f64 = 64.0
+
+/// How far a monster can see and shoot, in map units.
+pub const SIGHT_RANGE: f64 = 2048.0
+
+/// The size of the player.
+pub const PLAYER_RADIUS: f64 = 16.0
+pub const PLAYER_HEIGHT: f64 = 56.0
+pub const EYE_HEIGHT: f64 = 41.0
+
+/// One tic, in seconds.
+pub const TIC: f64 = 1.0 / 35.0
+
+/// The keys the player can carry.
+pub const KEY_BLUE: u32 = 1
+pub const KEY_YELLOW: u32 = 2
+pub const KEY_RED: u32 = 4
+pub const KEY_BLUE_SKULL: u32 = 8
+pub const KEY_YELLOW_SKULL: u32 = 16
+pub const KEY_RED_SKULL: u32 = 32
+
+/// What the player asks for in one tic.
+@derive(Copy)
+pub struct Cmd {
+    /// From -1, back, to 1, forward.
+    pub forward: f64 = 0.0
+    /// From -1, right, to 1, left.
+    pub strafe: f64 = 0.0
+    /// From -1, right, to 1, left.
+    pub turn: f64 = 0.0
+    pub look: f64 = 0.0
+    /// What the mouse adds to those, in radians.
+    pub mouse_turn: f64 = 0.0
+    pub mouse_look: f64 = 0.0
+    pub run: bool = false
+    pub fire: bool = false
+    pub act: bool = false
+}
+
+/// The player.
+@derive(Copy)
+pub struct Player {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub z: f64 = 0.0
+    /// Speed, in map units a tic.
+    pub vx: f64 = 0.0
+    pub vy: f64 = 0.0
+    pub vz: f64 = 0.0
+    pub angle: f64 = 0.0
+    pub pitch: f64 = 0.0
+    pub health: i32 = 100
+    pub armor: i32 = 0
+    pub armor_type: u8 = 0
+    pub bullets: i32 = 50
+    pub shells: i32 = 0
+    pub rockets: i32 = 0
+    pub cells: i32 = 0
+    pub backpack: bool = false
+    pub weapons: u32 = 3
+    pub keys: u32 = 0
+    pub weapon: u8 = 2
+    /// The weapon being changed to.
+    pub next_weapon: u8 = 2
+    /// How far down the weapon is held, from 0 to 96 rows.
+    pub lowered: f64 = 96.0
+    pub firing: bool = false
+    /// How many tics the shot has been going.
+    pub fire_tic: f64 = 0.0
+    /// Whether the trigger has been held since the last shot.
+    pub refire: bool = false
+    pub sector: u32 = 0
+    pub god: bool = false
+    /// How much the eye lags behind a step, and how far it has sunk in death.
+    pub step_off: f64 = 0.0
+    pub fallen: f64 = 0.0
+    /// Seconds before the player can move, after a teleport.
+    pub frozen: f64 = 0.0
+    /// What tints the screen.
+    pub pain: f64 = 0.0
+    pub bonus: f64 = 0.0
+    /// Seconds left of each power.
+    pub invulnerable: f64 = 0.0
+    pub invisible: f64 = 0.0
+    pub suit: f64 = 0.0
+    pub goggles: f64 = 0.0
+    pub berserk: bool = false
+    pub berserk_glow: f64 = 0.0
+    pub has_map: bool = false
+    /// Seconds the face keeps grinning.
+    pub grin: f64 = 0.0
+}
+
+/// A monster, an item, a shot or a decoration in the level.
+pub struct Actor {
+    pub kind: u16
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub vz: f64
+    pub angle: f64
+    pub health: i32
+    pub state: u8
+    /// Whether it has left the level; its place may be used again.
+    pub gone: bool
+    pub solid: bool
+    pub hanging: bool
+    pub bright: bool
+    pub sprite: str
+    /// The frames a thing that is no monster goes through.
+    pub frames: str
+    /// The script being played, and how many tics it has been going.
+    pub script: str
+    pub script_tic: f64
+    pub radius: f64
+    pub height: f64
+    pub flying: bool
+    pub anim: f64
+    pub ai: u8
+    pub reaction: f64
+    pub attack_timer: f64
+    pub pain_timer: f64
+    pub timer: f64
+    pub target: i64
+    /// Who threw it, for a missile.
+    pub owner: i64
+    pub missile: u8
+    pub damage: i32
+    pub speed: f64
+    pub attack: u8
+    /// Whether the attack under way is a claw.
+    pub clawing: bool
+    /// A lost soul in flight.
+    pub charging: bool
+    /// The way it is walking, and for how long it will keep to it.
+    pub heading: f64
+    pub heading_timer: f64
+    /// Whether it waits for the player to come into sight.
+    pub ambush: bool
+}
+
+/// The state of the game in progress.
+pub struct Game {
+    pub level: Level
+    pub map_name: str
+    pub player: Player
+    pub actors: Vec<Actor>
+    pub movers: Vec<Mover>
+    pub blinkers: Vec<Blinker>
+    pub pressed: Vec<Pressed>
+    pub crush_clock: f64
+    pub map_index: u64
+    pub message: str
+    pub message_timer: f64
+    pub cheat: [u8; 16]
+    pub cheat_len: u64
+    pub cheats_on: bool
+    pub monsters_off: bool
+    pub targets_off: bool
+    pub no_clip: bool
+    pub light_level: i32
+    pub finished: bool
+    pub secret_exit: bool
+    pub score: i32
+    pub kills: i32
+    pub items: i32
+    pub secrets: i32
+    pub kills_total: i32
+    pub items_total: i32
+    pub secrets_total: i32
+    /// How many missiles monsters have thrown.
+    pub thrown: u64
+    pub tic: u64
+    pub skill: u8
+    pub rng: u64
+    /// The noises of this tic.
+    pub noises: Vec<Noise>
+    pub sound_rng: u64
+}
+
+/// The player as the game starts.
+pub fn new_player() -> Player { Player {} }
+
+/// Show the player a message.
+pub fn say(mut g: Game, text: str) {
+    g.message = text.clone()
+    g.message_timer = 4.0
+}
+
+/// Whether a thing is a key.
+pub fn key_bit(kind: u16) -> u32 {
+    match kind {
+        5 => KEY_BLUE
+        6 => KEY_YELLOW
+        13 => KEY_RED
+        40 => KEY_BLUE_SKULL
+        39 => KEY_YELLOW_SKULL
+        38 => KEY_RED_SKULL
+        _ => 0
+    }
+}
+
+/// A random number below a limit.
+pub fn random_below(mut g: Game, limit: u64) -> u64 {
+    g.rng = (g.rng * 1103515245 + 12345) % 2147483648
+    if limit == 0 { return 0 }
+    // the low bits of this kind of generator hardly change
+    (g.rng >> 12) % limit
+}
+
+/// A random number between -1 and 1, mostly near the middle.
+pub fn random_spread(mut g: Game) -> f64 {
+    let a = random_below(mut g, 256).to_f64()
+    (a - random_below(mut g, 256).to_f64()) / 255.0
+}
+
+/// A thing with nothing special about it.
+pub fn plain_actor(kind: u16, x: f64, y: f64, z: f64) -> Actor {
+    Actor {
+        kind: kind, x: x, y: y, z: z, vz: 0.0, angle: 0.0, health: 0, state: ACTOR_ALIVE
+        gone: false, solid: false, hanging: false, bright: false
+        sprite: "", frames: "A", script: "", script_tic: 0.0
+        radius: 20.0, height: 16.0, flying: false, anim: 0.0
+        ai: AI_IDLE, reaction: 0.0, attack_timer: 0.0, pain_timer: 0.0, timer: 0.0
+        target: TARGET_NONE, owner: TARGET_NONE, missile: MISSILE_NONE, damage: 0, speed: 0.0
+        attack: ATTACK_NONE, clawing: false, charging: false
+        heading: 0.0, heading_timer: 0.0, ambush: false
+    }
+}
+
+/// Make a monster.
+pub fn make_monster(kind: u16, x: f64, y: f64, z: f64) -> Actor {
+    let info = monster_info(kind)
+    let a = plain_actor(kind, x, y, z)
+    a.sprite = info.sprite.clone()
+    a.health = info.health
+    a.radius = info.radius
+    a.height = info.height
+    a.flying = info.flying
+    a.speed = monster_speed(kind)
+    a.attack = info.attack
+    a.solid = true
+    a.bright = kind == 3006
+    a
+}
+
+/// Put an actor into the level, in a place nobody uses any more if there is
+/// one, and say where it went.
+pub fn add_actor(mut g: Game, move a: Actor) -> u64 {
+    // only shots and effects, which nobody points at, give up their place
+    for i in 0..g.actors.len() {
+        if g.actors[i].gone && g.actors[i].kind == 0 { g.actors[i] = a; return i }
+    }
+    g.actors.push(a)
+    g.actors.len() - 1
+}
+
+/// Play a short animation in the world: a puff, a splash, a flash of fog.
+pub fn spawn_effect(mut g: Game, sprite: str, script: str, x: f64, y: f64, z: f64) {
+    let a = plain_actor(0, x, y, z)
+    a.sprite = sprite.clone()
+    a.script = script.clone()
+    a.state = ACTOR_DEAD
+    a.flying = true
+    let _ = add_actor(mut g, move a)
+}
+
+/// Set up a level for play, on Doom's middle skill.
+pub fn start_level(move l: Level, map_index: u64, old: Player) -> Game { start_level_at(move l, map_index, old, 3) }
+
+/// Set up a level for play at a skill from 1 to 5, keeping what the player
+/// carries except for keys and powers.
+pub fn start_level_at(move l: Level, map_index: u64, old: Player, skill: u8) -> Game {
+    let wanted: u16 = if skill <= 2 { 1 } else if skill == 3 { 2 } else { 4 }
+    let actors: Vec<Actor> = Vec.new()
+    let player = Player {
+        health: old.health, armor: old.armor, armor_type: old.armor_type, bullets: old.bullets, shells: old.shells
+        rockets: old.rockets, cells: old.cells, backpack: old.backpack, weapons: old.weapons
+        weapon: old.next_weapon, next_weapon: old.next_weapon, god: old.god
+    }
+    let kills_total: i32 = 0
+    let items_total: i32 = 0
+    for t in l.things {
+        let angle = t.angle * std.f64.PI / 180.0
+        let sector = sector_under(l, t.x, t.y)
+        let floor = l.sectors[sector.to_u64()].floor_h
+        if t.kind == 1 {
+            player.x = t.x
+            player.y = t.y
+            player.z = floor
+            player.angle = angle
+            player.sector = sector
+            continue
+        }
+        // the things only a game with several players has
+        if t.flags & 16 != 0 || t.flags & wanted == 0 { continue }
+        if is_monster(t.kind) {
+            let a = make_monster(t.kind, t.x, t.y, floor)
+            a.angle = angle
+            a.ambush = t.flags & 8 != 0
+            if t.kind == 72 { a.hanging = true; a.z = l.sectors[sector.to_u64()].ceil_h - a.height }
+            if t.kind != 88 { kills_total += 1 }
+            actors.push(a)
+            continue
+        }
+        let info = thing_info(t.kind)
+        if info.sprite == "" { continue }
+        let a = plain_actor(t.kind, t.x, t.y, floor)
+        a.angle = angle
+        a.sprite = info.sprite.clone()
+        a.frames = info.frames.clone()
+        a.radius = info.radius
+        a.height = info.height
+        a.solid = info.solid
+        a.hanging = info.hanging
+        a.bright = info.bright
+        if info.hanging { a.z = l.sectors[sector.to_u64()].ceil_h - info.height }
+        if t.kind == 2035 { a.health = 20 }
+        if counts_as_item(t.kind) { items_total += 1 }
+        actors.push(a)
+    }
+    let g = Game {
+        map_name: l.name.clone()
+        level: l
+        player: player
+        actors: actors
+        movers: Vec.new()
+        blinkers: Vec.new()
+        pressed: Vec.new()
+        crush_clock: 0.0
+        map_index: map_index
+        message: ""
+        message_timer: 0.0
+        cheat: [0; 16]
+        cheat_len: 0
+        cheats_on: true
+        monsters_off: false
+        targets_off: false
+        no_clip: false
+        light_level: 0
+        finished: false
+        secret_exit: false
+        score: 0
+        kills: 0
+        items: 0
+        secrets: 0
+        kills_total: kills_total
+        items_total: items_total
+        secrets_total: 0
+        thrown: 0
+        tic: 0
+        skill: skill
+        rng: 20240101
+        noises: Vec.new()
+        sound_rng: 19941010
+    }
+    start_specials(mut g)
+    g
+}
+
+/// How many things of a kind are in the level.
+pub fn count_kind(g: Game, kind: u16) -> u64 {
+    let n: u64 = 0
+    for a in g.actors { if a.kind == kind && !a.gone { n += 1 } }
+    n
+}
+
+/// How many missiles are in the air.
+pub fn count_missiles(g: Game) -> u64 {
+    let n: u64 = 0
+    for a in g.actors { if a.missile != MISSILE_NONE && !a.gone { n += 1 } }
+    n
+}
+
+/// The player takes damage.
+///
+/// Doom soaks up a third of the damage with green armour and half of it with
+/// blue armour; the rest goes to health.
+pub fn hurt_player(mut g: Game, amount: i32) {
+    if g.player.health <= 0 { return }
+    if g.player.god || g.player.invulnerable > 0.0 { return }
+    let damage = if g.skill == 1 { std.num.max(amount / 2, 1) } else { amount }
+    if g.player.armor > 0 && g.player.armor_type > 0 {
+        let saved = if g.player.armor_type == 1 { damage / 3 } else { damage / 2 }
+        let used = std.num.min(g.player.armor, saved)
+        g.player.armor = g.player.armor - used
+        damage = damage - used
+        if g.player.armor <= 0 { g.player.armor_type = 0 }
+    }
+    let left = g.player.health - damage
+    g.player.health = left
+    g.player.pain = std.f64.min(g.player.pain + damage.to_f64(), 100.0)
+    if g.player.health <= 0 {
+        g.player.health = 0
+        g.player.firing = false
+        player_noise(mut g, if left < -50 { "PDIEHI" } else { "PLDETH" })
+        say(mut g, "You died. Press use to start again.")
+    } else {
+        player_noise(mut g, "PLPAIN")
+    }
+}
+
+/// Whether another thing is in the way of one at a place. `who` is the actor
+/// that is moving, or TARGET_PLAYER.
+///
+/// Two things that already overlap can still move apart.
+pub fn blocked_by_thing(g: Game, x: f64, y: f64, z: f64, r: f64, h: f64, who: i64) -> bool {
+    let (ox, oy) = if who == TARGET_PLAYER { (g.player.x, g.player.y) } else { (g.actors[who.to_u64()].x, g.actors[who.to_u64()].y) }
+    for i in 0..g.actors.len() {
+        if i.to_i64() == who { continue }
+        let a = g.actors[i]
+        if !a.solid || a.gone { continue }
+        let reach = a.radius + r
+        if std.f64.abs(a.x - x) >= reach || std.f64.abs(a.y - y) >= reach { continue }
+        if (a.hanging || a.flying) && (a.z >= z + h || a.z + a.height <= z) { continue }
+        if std.f64.hypot(a.x - x, a.y - y) < std.f64.hypot(a.x - ox, a.y - oy) { return true }
+    }
+    if who == TARGET_PLAYER || g.player.health <= 0 { return false }
+    let reach = PLAYER_RADIUS + r
+    if std.f64.abs(g.player.x - x) >= reach || std.f64.abs(g.player.y - y) >= reach { return false }
+    std.f64.hypot(g.player.x - x, g.player.y - y) < std.f64.hypot(g.player.x - ox, g.player.y - oy)
+}
+
+/// Try to put the player somewhere, and say what is in the way if it fails.
+fn try_player(mut g: Game, x: f64, y: f64) -> Option<Spot> {
+    let s = feel(g.level, x, y, PLAYER_RADIUS, false)
+    if !g.no_clip {
+        if !can_step(s, g.player.z, PLAYER_HEIGHT, true, false) { return .Some(s) }
+        if blocked_by_thing(g, x, y, g.player.z, PLAYER_RADIUS, PLAYER_HEIGHT, TARGET_PLAYER) { return .Some(Spot { wall: NO_ID, step: NO_ID, ..s }) }
+    }
+    let ox = g.player.x
+    let oy = g.player.y
+    g.player.x = x
+    g.player.y = y
+    if s.floor > g.player.z {
+        // the eye catches up with a step over the next few tics
+        g.player.step_off = std.f64.min(g.player.step_off + s.floor - g.player.z, 32.0)
+        g.player.z = s.floor
+    }
+    cross_lines(mut g, ox, oy, x, y, TARGET_PLAYER)
+    .None
+}
+
+/// Move the player by a step, sliding along whatever is in the way.
+fn slide_player(mut g: Game, dx: f64, dy: f64) {
+    let x = g.player.x
+    let y = g.player.y
+    let .Some(s) = try_player(mut g, x + dx, y + dy) else { return }
+    let line = if s.wall != NO_ID { s.wall } else { s.step }
+    if line != NO_ID {
+        let ld = g.level.lines[line.to_u64()]
+        let a = g.level.vertices[ld.v1.to_u64()]
+        let b = g.level.vertices[ld.v2.to_u64()]
+        let len = std.f64.max(std.f64.hypot(b.x - a.x, b.y - a.y), 0.001)
+        let ux = (b.x - a.x) / len
+        let uy = (b.y - a.y) / len
+        let along = dx * ux + dy * uy
+        if try_player(mut g, x + ux * along, y + uy * along).is_none() {
+            let v = g.player.vx * ux + g.player.vy * uy
+            g.player.vx = ux * v
+            g.player.vy = uy * v
+            return
+        }
+    }
+    if try_player(mut g, x + dx, y).is_none() { g.player.vy = 0.0; return }
+    if try_player(mut g, x, y + dy).is_none() { g.player.vx = 0.0; return }
+    g.player.vx = 0.0
+    g.player.vy = 0.0
+}
+
+/// Walk, turn, look and fall, for one tic.
+pub fn move_player(mut g: Game, cmd: Cmd) {
+    g.player.step_off = std.f64.max(g.player.step_off - std.f64.max(g.player.step_off * 0.25, 1.0), 0.0)
+    if g.player.frozen > 0.0 {
+        g.player.frozen = g.player.frozen - TIC
+        return
+    }
+    let turn = if cmd.run { 0.1227 } else { 0.0614 }
+    g.player.angle = std.f64.rem_euclid(g.player.angle + cmd.turn * turn + cmd.mouse_turn, std.f64.TAU)
+    g.player.pitch = std.f64.clamp(g.player.pitch + cmd.look * 0.04 + cmd.mouse_look, -0.6, 0.6)
+    let floor = feel(g.level, g.player.x, g.player.y, PLAYER_RADIUS, false).floor
+    if g.player.z <= floor {
+        let (sin, cos) = std.f64.sin_cos(g.player.angle)
+        let fwd = cmd.forward * (if cmd.run { 50.0 } else { 25.0 }) / 32.0
+        let left = cmd.strafe * (if cmd.run { 40.0 } else { 24.0 }) / 32.0
+        g.player.vx = g.player.vx + cos * fwd - sin * left
+        g.player.vy = g.player.vy + sin * fwd + cos * left
+    }
+    let speed = std.f64.hypot(g.player.vx, g.player.vy)
+    if speed > 0.01 {
+        // no step longer than half the player, so that no wall is jumped
+        let parts = (speed / 8.0).to_u64() + 1
+        for _ in 0..parts {
+            let dx = g.player.vx / parts.to_f64()
+            let dy = g.player.vy / parts.to_f64()
+            slide_player(mut g, dx, dy)
+        }
+    }
+    let under = feel(g.level, g.player.x, g.player.y, PLAYER_RADIUS, false).floor
+    if g.player.z > under {
+        g.player.vz = g.player.vz - 1.0
+        g.player.z = std.f64.max(g.player.z + g.player.vz, under)
+    }
+    if g.player.z <= under {
+        if g.player.vz < -8.0 { g.player.step_off = std.f64.min(-g.player.vz, 24.0); player_noise(mut g, "OOF") }
+        g.player.z = under
+        g.player.vz = 0.0
+        g.player.vx = g.player.vx * 0.90625
+        g.player.vy = g.player.vy * 0.90625
+        if speed < 0.06 { g.player.vx = 0.0; g.player.vy = 0.0 }
+    }
+    g.player.sector = sector_under(g.level, g.player.x, g.player.y)
+}
+
+/// What the floor under the player does to them.
+fn sector_effects(mut g: Game) {
+    let si = g.player.sector.to_u64()
+    let special = g.level.sectors[si].special
+    if special == 0 || g.player.z > g.level.sectors[si].floor_h { return }
+    if special == 9 {
+        g.secrets = g.secrets + 1
+        g.level.sectors[si].special = 0
+        say(mut g, "A secret is revealed!")
+        return
+    }
+    if g.tic % 32 != 0 { return }
+    let damage: i32 = match special {
+        7 => 5
+        5 => 10
+        4 | 16 => 20
+        11 => 20
+        _ => 0
+    }
+    if damage == 0 { return }
+    if special == 11 {
+        g.player.god = false
+        hurt_player(mut g, damage)
+        if g.player.health <= 10 { g.finished = true }
+        return
+    }
+    // the worst floors burn through a suit now and then
+    if g.player.suit > 0.0 && (damage < 20 || random_below(mut g, 256) >= 5) { return }
+    hurt_player(mut g, damage)
+}
+
+/// Run a timer down to nothing.
+fn run_down(t: f64, by: f64) -> f64 { std.f64.max(t - by, 0.0) }
+
+/// Play one tic of the game.
+pub fn run_tic(mut g: Game, cmd: Cmd) {
+    g.tic = g.tic + 1
+    g.noises.clear()
+    if g.player.health > 0 {
+        move_player(mut g, cmd)
+        if cmd.act { use_thing(mut g) }
+        sector_effects(mut g)
+        check_pickups(mut g)
+    } else {
+        g.player.fallen = std.f64.min(g.player.fallen + 1.0, 35.0)
+    }
+    weapon_tic(mut g, cmd.fire)
+    update_actors(mut g, TIC)
+    update_movers(mut g, TIC)
+    update_lights(mut g)
+    g.player.pain = run_down(g.player.pain, 1.0)
+    g.player.bonus = run_down(g.player.bonus, 1.0)
+    g.player.grin = run_down(g.player.grin, TIC)
+    g.player.invulnerable = run_down(g.player.invulnerable, TIC)
+    g.player.invisible = run_down(g.player.invisible, TIC)
+    g.player.suit = run_down(g.player.suit, TIC)
+    g.player.goggles = run_down(g.player.goggles, TIC)
+    g.player.berserk_glow = run_down(g.player.berserk_glow, TIC)
+    g.message_timer = run_down(g.message_timer, TIC)
+}
+
+/// Give the player ammunition, up to what they can carry.
+fn give_ammo(mut p: Player, bullets: i32, shells: i32, rockets: i32, cells: i32) -> bool {
+    let n: i32 = if p.backpack { 2 } else { 1 }
+    let got = (bullets > 0 && p.bullets < 200 * n) || (shells > 0 && p.shells < 50 * n) || (rockets > 0 && p.rockets < 50 * n) || (cells > 0 && p.cells < 300 * n)
+    p.bullets = std.num.min(p.bullets + bullets, 200 * n)
+    p.shells = std.num.min(p.shells + shells, 50 * n)
+    p.rockets = std.num.min(p.rockets + rockets, 50 * n)
+    p.cells = std.num.min(p.cells + cells, 300 * n)
+    got
+}
+
+/// Heal the player up to a limit. Says whether it did anything.
+fn heal(mut p: Player, by: i32, limit: i32) -> bool {
+    if p.health >= limit { return false }
+    p.health = std.num.min(p.health + by, limit)
+    true
+}
+
+/// Put armour on the player, if it is better than what they wear.
+fn wear(mut p: Player, kind: u8) -> bool {
+    let points = kind.to_i32() * 100
+    if p.armor >= points { return false }
+    p.armor = points
+    p.armor_type = kind
+    true
+}
+
+/// Pick up a weapon with some ammunition in it.
+fn take_weapon(mut g: Game, w: u8, bullets: i32, shells: i32, rockets: i32, cells: i32) -> bool {
+    let new = g.player.weapons & weapon_bit(w) == 0
+    let got = give_ammo(mut g.player, bullets, shells, rockets, cells)
+    if new {
+        give_weapon(mut g, w)
+        hold_weapon(mut g, w)
+        g.player.grin = 2.0
+    }
+    new || got
+}
+
+/// What picking up an item says, or nothing if the player has no use for it.
+fn pick_up(mut g: Game, kind: u16) -> Option<str> {
+    let key = key_bit(kind)
+    if key != 0 {
+        if g.player.keys & key != 0 { return .None }
+        g.player.keys = g.player.keys | key
+        let skull = if kind >= 38 { "skull key" } else { "keycard" }
+        return .Some("Picked up a ${key_name(if kind >= 38 { key / 8 } else { key })} ${skull}.")
+    }
+    let (got, text): (bool, str) = match kind {
+        2001 => (take_weapon(mut g, WEAPON_SHOTGUN, 0, 8, 0, 0), "You got the shotgun!")
+        82 => (take_weapon(mut g, WEAPON_SUPER, 0, 8, 0, 0), "You got the super shotgun!")
+        2002 => (take_weapon(mut g, WEAPON_CHAINGUN, 20, 0, 0, 0), "You got the chaingun!")
+        2003 => (take_weapon(mut g, WEAPON_ROCKET, 0, 0, 2, 0), "You got the rocket launcher!")
+        2004 => (take_weapon(mut g, WEAPON_PLASMA, 0, 0, 0, 40), "You got the plasma gun!")
+        2006 => (take_weapon(mut g, WEAPON_BFG, 0, 0, 0, 40), "You got the BFG9000!  Oh, yes.")
+        2005 => (take_weapon(mut g, WEAPON_CHAINSAW, 0, 0, 0, 0), "A chainsaw!  Find some meat!")
+        2007 => (give_ammo(mut g.player, 10, 0, 0, 0), "Picked up a clip.")
+        2048 => (give_ammo(mut g.player, 50, 0, 0, 0), "Picked up a box of bullets.")
+        2008 => (give_ammo(mut g.player, 0, 4, 0, 0), "Picked up 4 shotgun shells.")
+        2049 => (give_ammo(mut g.player, 0, 20, 0, 0), "Picked up a box of shotgun shells.")
+        2010 => (give_ammo(mut g.player, 0, 0, 1, 0), "Picked up a rocket.")
+        2046 => (give_ammo(mut g.player, 0, 0, 5, 0), "Picked up a box of rockets.")
+        2047 => (give_ammo(mut g.player, 0, 0, 0, 20), "Picked up an energy cell.")
+        17 => (give_ammo(mut g.player, 0, 0, 0, 100), "Picked up an energy cell pack.")
+        8 => {
+            g.player.backpack = true
+            let _ = give_ammo(mut g.player, 10, 4, 1, 20)
+            (true, "Picked up a backpack full of ammo!")
+        }
+        2011 => (heal(mut g.player, 10, 100), "Picked up a stimpack.")
+        2012 => (heal(mut g.player, 25, 100), "Picked up a medikit.")
+        2013 => { let _ = heal(mut g.player, 100, 200); (true, "Supercharge!") }
+        2014 => { let _ = heal(mut g.player, 1, 200); (true, "Picked up a health bonus.") }
+        2015 => {
+            g.player.armor = std.num.min(g.player.armor + 1, 200)
+            if g.player.armor_type == 0 { g.player.armor_type = 1 }
+            (true, "Picked up an armor bonus.")
+        }
+        2018 => (wear(mut g.player, 1), "Picked up the armor.")
+        2019 => (wear(mut g.player, 2), "Picked up the MegaArmor!")
+        83 => { g.player.health = 200; g.player.armor = 200; g.player.armor_type = 2; (true, "MegaSphere!") }
+        2022 => { g.player.invulnerable = 30.0; (true, "Invulnerability!") }
+        2023 => {
+            g.player.berserk = true
+            g.player.berserk_glow = 20.0
+            let _ = heal(mut g.player, 100, 100)
+            hold_weapon(mut g, WEAPON_FIST)
+            (true, "Berserk!")
+        }
+        2024 => { g.player.invisible = 60.0; (true, "Partial Invisibility") }
+        2025 => { g.player.suit = 60.0; (true, "Radiation Shielding Suit") }
+        2026 => { g.player.has_map = true; (true, "Computer Area Map") }
+        2045 => { g.player.goggles = 120.0; (true, "Light Amplification Visor") }
+        _ => (false, "")
+    }
+    if got { .Some(text) } else { .None }
+}
+
+/// Pick up anything the player is standing on.
+pub fn check_pickups(mut g: Game) {
+    for i in 0..g.actors.len() {
+        if g.actors[i].gone || !is_item(g.actors[i].kind) { continue }
+        let reach = PLAYER_RADIUS + 20.0
+        if std.f64.abs(g.player.x - g.actors[i].x) >= reach || std.f64.abs(g.player.y - g.actors[i].y) >= reach { continue }
+        let up = g.actors[i].z - g.player.z
+        if up > PLAYER_HEIGHT || up < -8.0 { continue }
+        let .Some(text) = pick_up(mut g, g.actors[i].kind) else { continue }
+        loud_noise(mut g, match g.actors[i].kind {
+            2001 | 2002 | 2003 | 2004 | 2005 | 2006 | 82 => "WPNUP"
+            2013 | 2022 | 2023 | 2024 | 2025 | 2026 | 2045 | 83 => "GETPOW"
+            _ => "ITEMUP"
+        })
+        g.actors[i].gone = true
+        g.actors[i].state = ACTOR_DEAD
+        if counts_as_item(g.actors[i].kind) { g.items = g.items + 1 }
+        g.player.bonus = std.f64.min(g.player.bonus + 6.0, 30.0)
+        say(mut g, text)
+    }
+}
+
+/// The cheat codes, as the letters to look for.
+const CHEAT_CODES: [str; 15] = ["IDDQD", "IDKFA", "IDBEHOLD", "IDDAVI", "IDAMMO", "IDBFG", "IDCHOPPER", "IDSPIS", "IDKILL", "NOMONST", "NOTARGET", "IDFRAME", "IDMYPOS", "IDRAND", "IDCLIP"]
+
+/// Whether the letters typed so far match a cheat code.
+fn cheat_matches(buf: [u8; 16], len: u64, code: [u8]) -> bool {
+    let n = code.len()
+    if len < n { return false }
+    for i in 0..n {
+        if buf[i] != code[i] { return false }
+    }
+    true
+}
+
+/// Whether the letters typed so far could still become a cheat code.
+///
+/// Doom throws away a cheat that cannot be finished, so a key that is bound
+/// to an action can be taken by a cheat that is being typed.
+pub fn cheat_possible(buf: [u8; 16], len: u64) -> bool {
+    if len == 0 { return true }
+    let i = 0
+    while i < CHEAT_CODES.len() {
+        let code = CHEAT_CODES[i]
+        let n = code.len()
+        if len <= n {
+            let ok = true
+            let j = 0
+            while j < len {
+                if buf[j] != code.byte(j) { ok = false }
+                j += 1
+            }
+            if ok { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Apply a cheat code, if the player typed one.
+pub fn type_cheat(mut g: Game, ch: u8) {
+    if !g.cheats_on { return }
+    let up = if ch >= 'a' && ch <= 'z' { ch - 32 } else { ch }
+    if up < 'A' || up > 'Z' {
+        g.cheat_len = 0
+        return
+    }
+    if g.cheat_len < 16 {
+        g.cheat[g.cheat_len] = up
+        g.cheat_len = g.cheat_len + 1
+    } else {
+        g.cheat[0] = up
+        g.cheat_len = 1
+    }
+    if !cheat_possible(g.cheat, g.cheat_len) {
+        g.cheat[0] = up
+        g.cheat_len = 1
+        if !cheat_possible(g.cheat, 1) { g.cheat_len = 0 }
+    }
+    let code = g.cheat
+    if cheat_matches(code, g.cheat_len, b"IDDQD") {
+        g.player.god = !g.player.god
+        g.message = if g.player.god { "GOD MODE ON" } else { "GOD MODE OFF" }
+        g.message_timer = 2.0
+        g.cheat_len = 0
+        return
+    }
+    if cheat_matches(code, g.cheat_len, b"IDKFA") {
+        give_all_weapons(mut g)
+        g.player.keys = 63
+        g.player.health = 200
+        g.player.armor = 200
+        g.player.armor_type = 2
+        g.message = "ALL ITEMS"
+        g.message_timer = 2.0
+        g.cheat_len = 0
+        return
+    }
+    if cheat_matches(code, g.cheat_len, b"IDBEHOLD") {
+        give_all_weapons(mut g)
+        g.player.keys = 63
+        g.message = "BEHOLD"
+        g.message_timer = 2.0
+        g.cheat_len = 0
+        return
+    }
+    if cheat_matches(code, g.cheat_len, b"IDDAVI") {
+        g.player.keys = 63
+        g.message = "ALL KEYS"
+        g.message_timer = 2.0
+        g.cheat_len = 0
+        return
+    }
+    if cheat_matches(code, g.cheat_len, b"IDBFG") {
+        give_weapon(mut g, WEAPON_BFG)
+        hold_weapon(mut g, WEAPON_BFG)
+        g.player.cells = g.player.cells + 50
+        g.message = "BFG 9000"
+        g.message_timer = 2.0
+        g.cheat_len = 0
+        return
+    }
+    if cheat_matches(code, g.cheat_len, b"IDAMMO") {
+        g.player.bullets = 200
+        g.player.shells = 50
+        g.player.rockets = 50
+        g.player.cells = 300
+        g.message = "FULL AMMO"
+        g.message_timer = 2.0
+        g.cheat_len = 0
+        return
+    }
+    if cheat_matches(code, g.cheat_len, b"IDCHOPPER") || cheat_matches(code, g.cheat_len, b"IDSPIS") {
+        give_weapon(mut g, WEAPON_CHAINSAW)
+        hold_weapon(mut g, WEAPON_CHAINSAW)
+        g.message = "CHAINSAW"
+        g.message_timer = 2.0
+        g.cheat_len = 0
+        return
+    }
+    if cheat_matches(code, g.cheat_len, b"IDKILL") {
+        for i in 0..g.actors.len() {
+            if is_monster(g.actors[i].kind) && !g.actors[i].gone { damage_actor(mut g, i, 100000, TARGET_PLAYER) }
+        }
+        g.message = "ALL MONSTERS KILLED"
+        g.message_timer = 2.0
+        g.cheat_len = 0
+        return
+    }
+    if cheat_matches(code, g.cheat_len, b"NOMONST") {
+        g.monsters_off = !g.monsters_off
+        g.message = if g.monsters_off { "MONSTERS OFF" } else { "MONSTERS ON" }
+        g.message_timer = 2.0
+        g.cheat_len = 0
+        return
+    }
+    if cheat_matches(code, g.cheat_len, b"NOTARGET") {
+        g.targets_off = !g.targets_off
+        g.message = if g.targets_off { "TARGETS OFF" } else { "TARGETS ON" }
+        g.message_timer = 2.0
+        g.cheat_len = 0
+        return
+    }
+    if cheat_matches(code, g.cheat_len, b"IDFRAME") {
+        g.light_level = g.light_level + 32
+        if g.light_level > 64 { g.light_level = 0 }
+        g.message = "LIGHT LEVEL CHANGED"
+        g.message_timer = 2.0
+        g.cheat_len = 0
+        return
+    }
+    if cheat_matches(code, g.cheat_len, b"IDMYPOS") {
+        let msg = "POSITION "
+        msg.push_i64(g.player.x.to_i64())
+        msg.push(",")
+        msg.push_i64(g.player.y.to_i64())
+        msg.push(" ANGLE ")
+        msg.push_i64((g.player.angle * 57.29578).to_i64())
+        g.message = msg
+        g.message_timer = 4.0
+        g.cheat_len = 0
+        return
+    }
+    if cheat_matches(code, g.cheat_len, b"IDCLIP") {
+        g.no_clip = !g.no_clip
+        g.message = if g.no_clip { "NO CLIPPING ON" } else { "NO CLIPPING OFF" }
+        g.message_timer = 2.0
+        g.cheat_len = 0
+        return
+    }
+    if cheat_matches(code, g.cheat_len, b"IDRAND") {
+        g.player.bullets = 200
+        g.player.shells = 50
+        g.player.rockets = 50
+        g.player.cells = 300
+        g.message = "AMMO"
+        g.message_timer = 2.0
+        g.cheat_len = 0
+        return
+    }
+}

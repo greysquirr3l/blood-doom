@@ -1,0 +1,307 @@
+namespace blood_doom
+
+/// What a thing that is not a monster is: how it looks and what it stops.
+pub struct ThingInfo {
+    pub sprite: str
+    /// The frames it goes through, as letters.
+    pub frames: str
+    pub radius: f64
+    pub height: f64
+    pub solid: bool
+    pub hanging: bool
+    pub bright: bool
+}
+
+/// A thing lying on the floor.
+fn lying(sprite: str, frames: str, bright: bool) -> ThingInfo {
+    ThingInfo { sprite: sprite.clone(), frames: frames.clone(), radius: 20.0, height: 16.0, solid: false, hanging: false, bright: bright }
+}
+
+/// A thing in the way.
+fn standing(sprite: str, frames: str, bright: bool) -> ThingInfo {
+    ThingInfo { sprite: sprite.clone(), frames: frames.clone(), radius: 16.0, height: 16.0, solid: true, hanging: false, bright: bright }
+}
+
+/// A thing hanging from the ceiling.
+fn hung(sprite: str, frames: str, height: f64, solid: bool) -> ThingInfo {
+    ThingInfo { sprite: sprite.clone(), frames: frames.clone(), radius: 16.0, height: height, solid: solid, hanging: true, bright: false }
+}
+
+/// What a thing is, by the number the map gives it.
+pub fn thing_info(kind: u16) -> ThingInfo {
+    match kind {
+        // weapons and ammunition
+        2001 => lying("SHOT", "A", false)
+        2002 => lying("MGUN", "A", false)
+        2003 => lying("LAUN", "A", false)
+        2004 => lying("PLAS", "A", false)
+        2005 => lying("CSAW", "A", false)
+        2006 => lying("BFUG", "A", false)
+        82 => lying("SGN2", "A", false)
+        2007 => lying("CLIP", "A", false)
+        2008 => lying("SHEL", "A", false)
+        2010 => lying("ROCK", "A", false)
+        2046 => lying("BROK", "A", false)
+        2047 => lying("CELL", "A", false)
+        2048 => lying("AMMO", "A", false)
+        2049 => lying("SBOX", "A", false)
+        17 => lying("CELP", "A", false)
+        8 => lying("BPAK", "A", false)
+        // health, armour and powers
+        2011 => lying("STIM", "A", false)
+        2012 => lying("MEDI", "A", false)
+        2013 => lying("SOUL", "ABCDCB", true)
+        2014 => lying("BON1", "ABCDCB", false)
+        2015 => lying("BON2", "ABCDCB", false)
+        2018 => lying("ARM1", "AB", false)
+        2019 => lying("ARM2", "AB", false)
+        83 => lying("MEGA", "ABCD", true)
+        2022 => lying("PINV", "ABCD", true)
+        2023 => lying("PSTR", "A", false)
+        2024 => lying("PINS", "ABCD", true)
+        2025 => lying("SUIT", "A", true)
+        2026 => lying("PMAP", "ABCDCB", true)
+        2045 => lying("PVIS", "AB", true)
+        // keys
+        5 => lying("BKEY", "AB", false)
+        6 => lying("YKEY", "AB", false)
+        13 => lying("RKEY", "AB", false)
+        40 => lying("BSKU", "AB", false)
+        39 => lying("YSKU", "AB", false)
+        38 => lying("RSKU", "AB", false)
+        // the dead
+        10 | 12 => lying("PLAY", "W", false)
+        15 => lying("PLAY", "N", false)
+        18 => lying("POSS", "L", false)
+        19 => lying("SPOS", "L", false)
+        20 => lying("TROO", "M", false)
+        21 => lying("SARG", "N", false)
+        22 => lying("HEAD", "L", false)
+        24 => lying("POL5", "A", false)
+        79 => lying("POB1", "A", false)
+        80 => lying("POB2", "A", false)
+        81 => lying("BRS1", "A", false)
+        // furniture
+        2035 => ThingInfo { sprite: "BAR1", frames: "AB", radius: 10.0, height: 42.0, solid: true, hanging: false, bright: false }
+        2028 => standing("COLU", "A", true)
+        25 => standing("POL1", "A", false)
+        26 => standing("POL6", "AB", false)
+        27 => standing("POL4", "A", false)
+        28 => standing("POL2", "A", false)
+        29 => standing("POL3", "AB", true)
+        30 => standing("COL1", "A", false)
+        31 => standing("COL2", "A", false)
+        32 => standing("COL3", "A", false)
+        33 => standing("COL4", "A", false)
+        34 => lying("CAND", "A", true)
+        35 => standing("CBRA", "A", true)
+        36 => standing("COL5", "AB", false)
+        37 => standing("COL6", "A", false)
+        41 => standing("CEYE", "ABCB", true)
+        42 => standing("FSKU", "ABC", true)
+        43 => standing("TRE1", "A", false)
+        44 => standing("TBLU", "ABCD", true)
+        45 => standing("TGRN", "ABCD", true)
+        46 => standing("TRED", "ABCD", true)
+        47 => standing("SMIT", "A", false)
+        48 => standing("ELEC", "A", false)
+        54 => ThingInfo { radius: 32.0, ..standing("TRE2", "A", false) }
+        55 => standing("SMBT", "ABCD", true)
+        56 => standing("SMGT", "ABCD", true)
+        57 => standing("SMRT", "ABCD", true)
+        70 => ThingInfo { radius: 10.0, ..standing("FCAN", "ABC", true) }
+        85 => standing("TLMP", "ABCD", true)
+        86 => standing("TLP2", "ABCD", true)
+        // what hangs about
+        49 => hung("GOR1", "ABCB", 68.0, true)
+        50 => hung("GOR2", "A", 84.0, true)
+        51 => hung("GOR3", "A", 84.0, true)
+        52 => hung("GOR4", "A", 68.0, true)
+        53 => hung("GOR5", "A", 52.0, true)
+        59 => hung("GOR2", "A", 84.0, false)
+        60 => hung("GOR4", "A", 68.0, false)
+        61 => hung("GOR3", "A", 52.0, false)
+        62 => hung("GOR5", "A", 52.0, false)
+        63 => hung("GOR1", "ABCB", 68.0, false)
+        73 => hung("HDB1", "A", 88.0, true)
+        74 => hung("HDB2", "A", 88.0, true)
+        75 => hung("HDB3", "A", 64.0, true)
+        76 => hung("HDB4", "A", 64.0, true)
+        77 => hung("HDB5", "A", 64.0, true)
+        78 => hung("HDB6", "A", 64.0, true)
+        _ => lying("", "", false)
+    }
+}
+
+/// Whether a thing is something the player can pick up.
+pub fn is_item(kind: u16) -> bool {
+    match kind {
+        2001 | 2002 | 2003 | 2004 | 2005 | 2006 | 82 => true
+        2007 | 2008 | 2010 | 2046 | 2047 | 2048 | 2049 | 17 | 8 => true
+        2011 | 2012 | 2013 | 2014 | 2015 | 2018 | 2019 | 83 => true
+        2022 | 2023 | 2024 | 2025 | 2026 | 2045 => true
+        5 | 6 | 13 | 38 | 39 | 40 => true
+        _ => false
+    }
+}
+
+/// Whether an item counts towards the level's item score.
+pub fn counts_as_item(kind: u16) -> bool {
+    match kind {
+        2013 | 2014 | 2015 | 83 | 2022 | 2023 | 2024 | 2026 | 2045 => true
+        _ => false
+    }
+}
+
+// Animation scripts
+//
+// A script says how a thing or a weapon moves through its frames, as words
+// like `E10 F8!* E8`: show frame E for ten tics, then F for eight, then E
+// again. A `!` marks the word that fires the shot when it starts, and a `*`
+// one that glows in the dark. A last word without a number stays for good.
+
+/// The frame a script shows at a tic.
+@derive(Copy)
+pub struct Pose {
+    pub frame: u64
+    pub bright: bool
+    /// Whether the script has come to its last word.
+    pub done: bool
+    /// Whether it has run past it, with nothing left to show.
+    pub over: bool
+}
+
+/// Where a script is at a tic.
+pub fn script_at(script: str, tic: f64) -> Pose {
+    let b: [u8] = script
+    let i: u64 = 0
+    let end: f64 = 0.0
+    let pose = Pose { frame: 0, bright: false, done: true, over: true }
+    while i < b.len() {
+        pose.frame = (b[i] - 65).to_u64()
+        pose.bright = false
+        i += 1
+        let tics: u64 = 0
+        let timed = false
+        while i < b.len() && b[i] != 32 {
+            if b[i] == 42 { pose.bright = true }
+            if b[i] >= 48 && b[i] <= 57 { tics = tics * 10 + (b[i] - 48).to_u64(); timed = true }
+            i += 1
+        }
+        i += 1
+        end += tics.to_f64()
+        if !timed || tic < end {
+            pose.done = !timed
+            pose.over = false
+            return pose
+        }
+    }
+    pose
+}
+
+/// How many shots a script fires from one tic up to another.
+pub fn script_shots(script: str, from: f64, to: f64) -> u64 {
+    let b: [u8] = script
+    let i: u64 = 0
+    let start: f64 = 0.0
+    let shots: u64 = 0
+    while i < b.len() {
+        let tics: u64 = 0
+        let fires = false
+        while i < b.len() && b[i] != 32 {
+            if b[i] == 33 { fires = true }
+            if b[i] >= 48 && b[i] <= 57 { tics = tics * 10 + (b[i] - 48).to_u64() }
+            i += 1
+        }
+        i += 1
+        if fires && start >= from && start < to { shots += 1 }
+        start += tics.to_f64()
+    }
+    shots
+}
+
+/// How a monster attacks.
+pub fn attack_script(kind: u16, melee: bool) -> str {
+    match kind {
+        3004 => "E10 F8!* E8"
+        9 => "E10 F10!* E10"
+        65 => "E10 F4!* E4!* F4!* E4!* F4!* E4!*"
+        84 => "E10 F10 G4!* F6 G4!*"
+        3001 => "E8 F8 G6!"
+        3002 | 58 => "E8 F8 G8!"
+        3005 => "B5 C5 D5!*"
+        3003 | 69 => "E8 F8 G8!"
+        3006 => "C10* D4!*"
+        7 => "A20* G4!* H4!* G4!* H4!* G4!* H4!*"
+        16 => "E6 F12!* E12 F12!* E12 F12!*"
+        64 => "G10* G8!* H8* I8* J8* K8* L8* M8* N8* O8* P20*"
+        66 => if melee { "G6 H6 I6!" } else { "J10* J10!* K10" }
+        67 => "G20 H10!* I5 G5 H10!* I5 G5 H10!* I5 G5"
+        68 => "A20* G4!* H4* G4!* H4* G4!* H4*"
+        71 => "D5 E5 F5!*"
+        _ => "A10!"
+    }
+}
+
+/// How a monster, or a barrel, dies.
+pub fn death_script(kind: u16, gibbed: bool) -> str {
+    match kind {
+        3004 => if gibbed { "M5 N5 O5 P5 Q5 R5 S5 T5 U" } else { "H5 I5 J5 K5 L" }
+        9 => if gibbed { "M5 N5 O5 P5 Q5 R5 S5 T5 U" } else { "H5 I5 J5 K5 L" }
+        65 => if gibbed { "O5 P5 Q5 R5 S5 T" } else { "H5 I5 J5 K5 L5 M5 N" }
+        84 => if gibbed { "N5 O5 P5 Q5 R5 S5 T5 U5 V" } else { "I5 J5 K5 L5 M" }
+        3001 => if gibbed { "N5 O5 P5 Q5 R5 S5 T5 U" } else { "I8 J8 K6 L6 M" }
+        3002 | 58 => "I8 J8 K4 L4 M4 N"
+        3005 => "G8 H8 I8 J8 K8 L"
+        3003 | 69 => "I8 J8 K8 L8 M8 N8 O"
+        3006 => "F6* G6* H6* I6* J6 K6"
+        7 => "J20 K10 L10 M10 N10 O10 P10 Q10 R10 S"
+        16 => "H10 I10 J10 K10 L10 M10 N10 O10 P"
+        64 => "Q7 R7 S7 T7 U7 V7 W7 X5 Y5 Z"
+        66 => "L7 M7 N7 O7 P7 Q"
+        67 => "K6 L6 M6 N6 O6 P6 Q6 R6 S6 T"
+        68 => "J20 K7 L7 M7 N7 O7 P"
+        71 => "H8* I8* J8* K8* L8* M8*"
+        72 => "A6 B6 C6 D6 E6 F6 G6 H6 I6 J6 K6 L"
+        2035 => "A5* B5* C5!* D10* E10*"
+        _ => "A"
+    }
+}
+
+/// The frame a monster flinches with.
+pub fn pain_frame(kind: u16) -> u64 {
+    match kind {
+        3004 | 9 | 65 | 16 | 71 => 6
+        3001 | 3002 | 58 | 3003 | 69 | 84 => 7
+        3005 | 3006 => 4
+        7 | 68 => 8
+        64 => 16
+        66 => 11
+        67 => 9
+        72 => 12
+        88 => 1
+        _ => 0
+    }
+}
+
+/// How many frames a monster walks with, from A on.
+pub fn walk_frames(kind: u16) -> u64 {
+    match kind {
+        3005 | 72 | 88 => 1
+        3006 => 2
+        71 => 3
+        7 | 64 | 66 | 67 | 68 => 6
+        _ => 4
+    }
+}
+
+/// How many tics a monster takes over each step, which with its speed says
+/// how fast it really goes.
+pub fn step_tics(kind: u16) -> f64 {
+    match kind {
+        3004 | 67 => 4.0
+        3002 | 58 | 64 | 66 => 2.0
+        3006 => 6.0
+        _ => 3.0
+    }
+}
